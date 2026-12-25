@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   analysis:
+    # Not available for private repositories.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04
     permissions:
       contents: read
