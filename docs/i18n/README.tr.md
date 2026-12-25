@@ -81,7 +81,7 @@ Ayrıntılar: [docs/ALTERCHAT.md](../ALTERCHAT.md) (İngilizce).
 
 ## Kurulum
 
-Hazır paketler ilk sürüm yayınlandığında [sürümler sayfasında](https://github.com/onurbaydas/AlterNet/releases) yer alacak. O zamana kadar kaynaktan derleyin.
+Hazır paketler [sürümler sayfasında](https://github.com/onurbaydas/AlterNet/releases/latest). İsterseniz kaynaktan da derleyebilirsiniz.
 
 **Komut satırı aracı ve düğüm.** [Rust](https://rustup.rs) ve bir C derleyicisi gerekir.
 
