@@ -1,121 +1,91 @@
-# Contributing to AlterNet
+# Contributing
 
-Thank you for contributing to AlterNet. The project combines peer-to-peer
-networking, signed publishing, local identity, browser integration, and WASM
-sandboxing, so small changes can have security impact.
-
-## Principles
-
-- Preserve serverless operation.
-- Preserve local key ownership.
-- Verify content by CID before trusting bytes.
-- Verify signatures before trusting mutable records.
-- Treat all peer, DHT, website, and WASM input as hostile.
-- Keep privacy claims tied to implemented behavior.
-- Update documentation with protocol or security changes.
+Bug reports, fixes, tests and documentation are welcome. For larger changes,
+open an issue first so the approach can be discussed before you write the code.
+Vulnerabilities are reported privately, see [SECURITY.md](SECURITY.md).
 
 ## Setup
 
-Requirements:
-
-- Rust 1.95+
-- Node.js 20+
-- npm
-- Tauri v2 prerequisites
+- Rust: the version in `rust-toolchain.toml` is installed by `rustup` on first
+  use.
+- Node.js 22 and the
+  [prerequisites of Tauri 2](https://v2.tauri.app/start/prerequisites/), for the
+  desktop browser.
+- CMake and Perl, to compile native dependencies.
 
 ```bash
-git clone https://github.com/onurbaydas/AlterNet.git
+git clone https://github.com/onurbaydas/AlterNet
 cd AlterNet
-rustup update stable
-cargo check --workspace
-```
-
-Browser setup:
-
-```bash
-cd alternet-browser
-npm install
-npx tauri dev
-```
-
-## Checks
-
-Before opening a PR:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+(cd alternet-browser && npm ci && npm run build)
 cargo test --workspace
 ```
 
-Browser:
+The desktop crate embeds the built interface, so the `npm` step has to come
+first. Without the Tauri prerequisites, work on the other crates only:
 
 ```bash
-cd alternet-browser
-npm run build
+cargo test -p alternet-core -p alternet-cli -p alternet-node
 ```
 
-If a check cannot be run, explain the reason in the PR.
+Start the desktop browser with `npm run tauri dev` in `alternet-browser`.
 
-## Pull Request Guidance
+## Layout
 
-Good PRs include:
+| Directory | Content |
+| --- | --- |
+| `alternet-core` | library: content, records, names, network, apps |
+| `alternet-cli` | command line tool `alternet` |
+| `alternet-node` | server program `alternet-node` |
+| `alternet-browser` | desktop browser: React interface, Rust part in `src-tauri` |
+| `libp2p-community-tor` | copy of the Tor transport, adapted to this project |
+| `bootstrap` | installation of a server node |
+| `fuzz` | fuzz targets |
+| `scripts` | checks and the version script |
 
-- clear summary
-- motivation
-- affected modules
-- test plan
-- security impact
-- migration notes
-- screenshots for browser UI changes
-- documentation updates
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the parts work together.
 
-Keep PRs scoped. Protocol, browser security, and cryptography changes should be
-small enough to review carefully.
+## Before a pull request
 
-## Security-Sensitive Areas
+CI runs these checks on Linux, Windows and macOS:
 
-Request extra review for changes touching:
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 scripts/check_invokes.py
+python3 scripts/check_tauri_versions.py
+```
 
-- `alternet-core/src/content.rs`
-- `alternet-core/src/types.rs`
-- `alternet-core/src/publish.rs`
-- `alternet-core/src/network.rs`
-- `alternet-core/src/exchange.rs`
-- `alternet-core/src/naming.rs`
-- `alternet-core/src/replication.rs`
-- `alternet-core/src/routing.rs`
-- `alternet-core/src/onion.rs`
-- `alternet-core/src/apps.rs`
-- `alternet-browser/src-tauri/src/commands/browse.rs`
-- GitHub Actions release workflows
+Keep a pull request to one subject. Describe what changes and why, and how you
+tested it. Add an entry to the `[Unreleased]` section of
+[CHANGELOG.md](CHANGELOG.md) if users will notice the change.
 
-## Test Ideas
+## Rules for the code
 
-- corrupted block is rejected
-- manifest tampering fails verification
-- manifest rollback is rejected by local history
-- large files produce multi-block DAGs
-- encrypted content fails with wrong key
-- pin GC preserves pinned blocks
-- petname and zone delegation tampering fails
-- WASM without granted capability fails to instantiate
-- browser `alter://` path traversal is impossible
-- malformed network payload does not panic the node
+- Data from other nodes, sites and apps is hostile. Check its size before
+  decoding it and its signature or hash before using it. It must not be able to
+  cause a panic.
+- Checks that protect the user belong in Rust, not only in the interface.
+- A change to stored files, records or messages needs a new format or protocol
+  version and a note in the changelog.
+- A new kind of data that other nodes can observe has to be described in
+  [THREAT_MODEL.md](THREAT_MODEL.md).
+- New behaviour and fixed bugs come with a test. Tests must not need the
+  internet.
 
-## Documentation
+## Fuzzing
 
-Update Markdown docs when:
+The fuzz targets cover everything that parses data from others. They need a
+nightly toolchain and `cargo install cargo-fuzz`:
 
-- CLI commands change
-- network protocol messages change
-- DHT keys or record formats change
-- manifest format changes
-- browser behavior changes
-- security assumptions change
-- a feature moves from experimental to supported
+```bash
+cp Cargo.lock fuzz/Cargo.lock
+cargo +nightly fuzz run fuzz_record -- -max_total_time=60
+```
 
-## Vulnerabilities
+`cargo +nightly fuzz list` shows all targets. CI runs each of them once a week.
 
-Do not report exploitable vulnerabilities in public issues. Follow
-[SECURITY.md](SECURITY.md).
+## License
+
+Contributions are published under the [license of the project](LICENSE),
+AGPL-3.0-only.

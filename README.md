@@ -1,491 +1,231 @@
-<div align="center">
-  <h1>بِسْمِ اللَّهِ الرَّحْمَنِ الرَّحِيمِ</h1>
-  <h2>AlterNet</h2>
-  <p><strong>Serverless, accountless, content-addressed web infrastructure</strong></p>
+<p align="center"><img src="docs/brand/logo.svg" alt="AlterNet logo" width="112" height="112"></p>
 
-  [![CI](https://github.com/onurbaydas/AlterNet/actions/workflows/ci.yml/badge.svg)](https://github.com/onurbaydas/AlterNet/actions/workflows/ci.yml)
-  [![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-  [![Tauri](https://img.shields.io/badge/Tauri-v2-blue?style=flat-square&logo=tauri)](https://tauri.app/)
-  [![WebAssembly](https://img.shields.io/badge/WASM-wasmtime-654ff0?style=flat-square&logo=webassembly)](https://webassembly.org/)
-  [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
-</div>
+<h1 align="center">AlterNet</h1>
 
----
+<p align="center"><strong>Publish and read websites without a server.</strong><br>
+A peer-to-peer network with a desktop browser, a command line tool and a node for servers.</p>
 
-## Overview
+<p align="center">English · <a href="docs/i18n/README.tr.md">Türkçe</a></p>
 
-AlterNet is an experimental peer-to-peer publishing stack for an alternative
-web: content is addressed by hash, sites are described by signed manifests,
-names are local or Web-of-Trust based, and every device can become a client,
-publisher, seed, or relay.
+<p align="center">
+  <a href="https://github.com/onurbaydas/AlterNet/actions/workflows/ci.yml"><img src="https://github.com/onurbaydas/AlterNet/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_3.0-blue.svg" alt="License: AGPL-3.0"></a>
+  <img src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-333" alt="Linux, macOS and Windows">
+  <img src="https://img.shields.io/badge/Rust-1.96-b7410e?logo=rust&logoColor=white" alt="Rust 1.96">
+</p>
 
-The repository contains:
+<p align="center">
+  <a href="https://onurbaydas.github.io/AlterNet/"><b>▶ Live demo</b></a> ·
+  <a href="#install">Install</a> ·
+  <a href="docs/features.md">All features</a> ·
+  <a href="THREAT_MODEL.md">What it protects, and what not</a> ·
+  <a href="#contribute">Contribute</a>
+</p>
 
-- a Rust protocol library (`alternet-core`)
-- a command-line publisher/fetcher (`alternet-cli`)
-- a headless seed/relay daemon (`alternet-node`)
-- a Tauri desktop browser (`alternet-browser`)
-- a vendored Tor transport adapter for libp2p experiments
+<table align="center">
+<tr><td align="center"><h3>0</h3></td><td align="center"><h3>0</h3></td><td align="center"><h3>3</h3></td><td align="center"><h3>4</h3></td><td align="center"><h3>2</h3></td></tr>
+<tr><td align="center"><sub>servers to rent</sub></td><td align="center"><sub>accounts</sub></td><td align="center"><sub>programs: browser, CLI, node</sub></td><td align="center"><sub>privacy levels</sub></td><td align="center"><sub>UI languages</sub></td></tr>
+</table>
 
-AlterNet is alpha-stage infrastructure. It is useful for local testing, protocol
-experimentation, and research into serverless publishing. It has not completed
-an independent security audit.
+<p align="center"><img src="docs/screenshots/site.png" alt="The AlterNet browser showing a site and its details" width="100%"></p>
 
-## Table of Contents
+You publish a folder. AlterNet signs it with your key, splits it into blocks and gives you an `alter://` address. Everybody who has the address can open the site, and everybody who keeps a copy serves it too, so it stays reachable while your computer is off.
 
-- [Core Ideas](#core-ideas)
-- [Current Capabilities](#current-capabilities)
-- [Repository Layout](#repository-layout)
-- [Architecture at a Glance](#architecture-at-a-glance)
-- [Quick Start](#quick-start)
-- [CLI Examples](#cli-examples)
-- [Desktop Browser](#desktop-browser)
-- [Headless Node](#headless-node)
-- [Docker](#docker)
-- [Security Posture](#security-posture)
-- [Development](#development)
-- [Documentation Map](#documentation-map)
-- [Project Status](#project-status)
-- [License](#license)
-- [Support](#support)
+> **Status: 0.2, early.** Publishing, reading, keeping sites, names, tags, boards, apps, onion relaying and encrypted sites work and are covered by tests that run several real nodes. There has been **no independent security audit**, there are **no public entry nodes** yet, and formats may still change. On a local network nodes find each other by themselves; over the internet you need the address of at least one node, for example [your own](bootstrap/README.md).
 
-## Core Ideas
+## Try it
 
-### Content Addressing
+| | |
+|---|---|
+| **Just look** | Click through the [online demo](https://onurbaydas.github.io/AlterNet/): simulated data, nothing to install. |
+| **Two computers, one network** | On the first: `alternet publish ./my-site`. On the second: `alternet cat alter://…`, or open the address in the browser. |
+| **One computer** | Follow [Two nodes on one machine](#two-nodes-on-one-machine). |
 
-AlterNet stores content as Merkle DAG blocks. Each block is identified by a
-BLAKE3-based 32-byte CID. If bytes change, the CID changes. A peer cannot serve
-tampered data without being detected by the receiver.
+## How it compares
 
-### Signed Publishing
+| | **AlterNet** | Ordinary hosting | Tor onion service | IPFS |
+|---|:---:|:---:|:---:|:---:|
+| Works without a server that is always on | ✅ if others keep a copy | ❌ | ❌ | ✅ if others keep a copy |
+| Address belongs to a key, not a registrar | ✅ | ❌ | ✅ | ➖ through IPNS |
+| Pages are kept from loading anything elsewhere | ✅ in the browser | ❌ | ❌ | ❌ |
+| Hides the reader's IP address | ➖ in onion and Tor mode | ❌ | ✅ | ❌ |
+| Server-side code, logins, databases | ❌ static sites and local apps | ✅ | ✅ | ❌ |
+| Mature and widely used | ❌ | ✅ | ✅ | ✅ |
 
-Sites are published as signed manifests. A manifest binds:
+## Highlights
 
-- author public key
-- monotonically increasing sequence number
-- Merkle DAG root CID
-- metadata such as title, description, MIME type, tags, and encryption flag
-- Ed25519 signature
+<table>
+<tr>
+<td width="50%" valign="top">
+<h3>Publish a folder</h3>
+Choose a folder, add a title and tags, done. Updates keep the same address and carry a higher version number; readers do not fall back to a version older than one they have seen. Hidden files such as <code>.env</code> are left out.
+<br><br><img src="docs/screenshots/publish.png" alt="Publishing a site">
+</td>
+<td width="50%" valign="top">
+<h3>Names you choose</h3>
+Give addresses names that are valid for you, use the names of people you trust, and hand out subnames such as <code>docs.alice</code>. There is no global registry.
+<br><br><img src="docs/screenshots/names.png" alt="Names and trusted people">
+</td>
+</tr>
+<tr>
+<td valign="top">
+<h3>Boards</h3>
+Discussion threads that live on the devices of their readers. Every post is signed. Hiding somebody is your decision and affects only you.
+<br><br><img src="docs/screenshots/boards.png" alt="A discussion board">
+</td>
+<td valign="top">
+<h3>Discover</h3>
+Sites are found by tag. The answers come from the nodes that keep the sites, and each one is checked against its author's signature.
+<br><br><img src="docs/screenshots/discover.png" alt="Search by tag">
+</td>
+</tr>
+<tr>
+<td valign="top">
+<h3>Apps in a sandbox</h3>
+A site can contain a WebAssembly program. It runs with a computing and memory budget and gets the clock, storage or other sites only if you allow it. See <a href="docs/APPS.md">docs/APPS.md</a>.
+<br><br><img src="docs/screenshots/app.png" alt="An app asking for permission">
+</td>
+<td valign="top">
+<h3>Four privacy levels</h3>
+From encrypted connections to onion relays and Tor. If a level cannot be kept, AlterNet stops instead of quietly using a weaker one. <a href="THREAT_MODEL.md">The threat model</a> lists what each level does not hide.
+<br><br><img src="docs/screenshots/settings.png" alt="Privacy settings">
+</td>
+</tr>
+</table>
 
-This gives AlterNet mutable sites without giving up verification.
+<details>
+<summary><b>More screenshots</b></summary>
 
-### Local Names, Not Global DNS
+| | |
+|---|---|
+| ![Start page](docs/screenshots/start.png) | ![Light theme](docs/screenshots/start.light.png) |
+| ![Turkish start page](docs/screenshots/start.tr.png) | ![Turkish site view](docs/screenshots/site.tr.png) |
 
-`alter://<self-certifying-key>` addresses are cryptographic. Human-friendly
-names are local petnames or Web-of-Trust records. There is no registrar and no
-global namespace to squat.
+<sub>Taken from the <a href="https://onurbaydas.github.io/AlterNet/">online demo</a>; sites and people are made up.</sub>
+</details>
 
-### Every Device Can Help
+## Together with AlterChat
 
-Any user can pin content and serve blocks to others. Popular content naturally
-gains more replicas because more people keep it.
+[AlterChat](https://github.com/onurbaydas/AlterChat) is the messenger next to this browser. The two programs are independent and connected only by links:
 
-### Sandboxed Compute
+- Add your AlterChat invite when publishing, and readers get a **Message the author** button.
+- **Share in AlterChat** hands a site to a conversation. You still press send yourself.
+- `alter://` links in AlterChat messages appear as cards and open here.
 
-AlterNet includes a WASM application host using `wasmtime`. Apps are signed,
-hash-bound to their manifests, and run under a capability policy with fuel
-limits.
+Neither starts the other without a click. Details: [docs/ALTERCHAT.md](docs/ALTERCHAT.md).
 
-## Current Capabilities
-
-### AlterFS: Content Storage
-
-- BLAKE3 CIDs.
-- 256 KiB chunk size.
-- Merkle DAG nodes for files and directories.
-- Deterministic directory ordering.
-- File-system block store with prefix sharding.
-- Local quota enforcement.
-- Optional leaf-content encryption using AES-256-GCM.
-- CBOR serialization through `ciborium`.
-
-### AlterSites: Publishing
-
-- Ed25519-signed manifests.
-- Monotonic sequence numbers for replay/rollback resistance.
-- Manifest serialization/deserialization.
-- Manifest history store for append-only local validation.
-- Metadata fields for title, description, MIME type, tags, and encryption flag.
-
-### AlterExchange: Block Transfer
-
-- libp2p request-response protocol.
-- `WantBlock`, `WantBlocks`, `HaveQuery`, `WantManifest`, and onion-forward
-  request variants.
-- CID verification after receiving block data.
-- Maximum block-size guard in the network path.
-
-### Network Layer
-
-- Kademlia DHT provider records and key-value records.
-- mDNS local discovery.
-- Identify.
-- libp2p request-response with CBOR.
-- relay server/client and DCUtR behaviours.
-- TCP with Noise and Yamux.
-- optional Tor transport path through vendored `libp2p-community-tor`.
-- chaff loop for padded privacy mode.
-
-### AlterNS: Naming
-
-- self-certifying `alter://` URIs.
-- local petname store in CBOR.
-- Web-of-Trust resolver with bounded BFS depth.
-- signed petname lists.
-- signed zone delegation for addresses such as `alter://alice/blog`.
-
-### Replication
-
-- pin records with root CID, author key, label, timestamps, and block list.
-- persistent `pins.cbor` pin store.
-- mark-and-sweep garbage collection.
-- quota-aware unpinning of least-recently accessed content.
-- headless node refresh loop for provider records.
-
-### Discovery and Feeds
-
-- signed tag claims.
-- DHT tag keys.
-- local tag index.
-- Web-of-Trust subscription list.
-- CLI feed pull command to fetch latest manifests from subscribed authors.
-
-### WASM Apps
-
-- signed `AppManifest`.
-- BLAKE3 binding between manifest and WASM bytes.
-- deny-all capability policy by default.
-- optional capabilities: clock, content read, storage write, network access.
-- wasmtime fuel limit for infinite-loop protection.
-
-### Desktop Browser
-
-- Tauri v2 backend.
-- React desktop shell.
-- `alter://` custom protocol handler.
-- address bar, history, refresh, and sidebar.
-- background fetch of published sites.
-- local extraction and MIME serving of fetched DAGs.
-- publish, pin, identity, and name-resolution commands.
-
-## Repository Layout
-
-```text
-AlterNet-master/
-├─ alternet-core/              Protocol library
-│  ├─ src/content.rs           AlterFS block store and Merkle DAG
-│  ├─ src/publish.rs           Signed manifests and manifest history
-│  ├─ src/network.rs           libp2p node handle and swarm loop
-│  ├─ src/naming.rs            Petnames, WoT resolver, zone delegation
-│  ├─ src/replication.rs       Pins, seeding, garbage collection
-│  ├─ src/routing.rs           privacy levels, padding, onion request wrapper
-│  ├─ src/discovery.rs         tags and feed primitives
-│  ├─ src/apps.rs              WASM capability sandbox
-│  └─ src/board.rs             CRDT board/forum experiments
-├─ alternet-cli/               Publish, fetch, pin, name, feed, app, board commands
-├─ alternet-node/              Headless seed/relay daemon
-├─ alternet-browser/           Tauri browser application
-├─ libp2p-community-tor/       Vendored Tor transport adapter
-├─ Dockerfile
-├─ docker-compose.yml
-├─ alternet.service
-├─ ARCHITECTURE.md
-├─ THREAT_MODEL.md
-├─ SECURITY.md
-└─ CONTRIBUTING.md
-```
-
-## Architecture at a Glance
+## How it works
 
 ```mermaid
-flowchart TD
-    subgraph Tools["User-facing tools"]
-        CLI["alternet-cli"]
-        Browser["Tauri Browser"]
-        Node["alternet-node"]
-    end
-
-    subgraph Core["alternet-core"]
-        Identity["Identity\nEd25519"]
-        Content["AlterFS\nCID + Merkle DAG"]
-        Publish["AlterSites\nSigned manifests"]
-        Names["AlterNS\nPetnames + WoT"]
-        Replication["Pin / Seed / GC"]
-        Apps["WASM sandbox"]
-        Routing["Privacy routing"]
-        Network["libp2p node"]
-    end
-
-    subgraph P2P["Peer-to-peer network"]
-        DHT["Kademlia DHT"]
-        Providers["Provider records"]
-        Exchange["Block exchange"]
-        Relay["Relay / DCUtR / Tor"]
-    end
-
-    CLI --> Core
-    Browser --> Core
-    Node --> Core
-    Content --> Publish
-    Publish --> Network
-    Names --> Network
-    Replication --> Network
-    Apps --> Content
-    Routing --> Network
-    Network --> DHT
-    Network --> Providers
-    Network --> Exchange
-    Network --> Relay
+flowchart LR
+  folder["Your folder"] -- "split, hash" --> blocks["Blocks<br/>named by BLAKE3 hash"]
+  blocks --> manifest["Manifest<br/>root, title, version<br/>signed with your key"]
+  manifest -- "stored under your address" --> dht[("DHT<br/>spread over the nodes")]
+  reader["Reader"] -- "1 · newest manifest?" --> dht
+  reader -- "2 · who keeps the site?" --> dht
+  reader -- "3 · blocks, each one checked" --> you["You"]
+  reader -- "3 · blocks, each one checked" --> keeper["Anyone who keeps a copy"]
 ```
 
-The full module-level design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+- **The address is the key.** `alter://` plus 56 characters: an Ed25519 public key with a checksum against typing mistakes.
+- **Nothing is trusted on arrival.** Manifests are checked against the address, blocks against their hash. A dishonest node can refuse to answer but cannot change a page.
+- **Reading is not serving.** Only sites you decided to keep are served to others. Otherwise anyone could ask your node which sites you visited.
+- **Pages stay inside their site.** The browser shows them in a sandboxed frame whose policy forbids the ordinary web.
 
-## Quick Start
+More in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-### Requirements
+## Install
 
-- **Rust 1.95+**. The current dependency graph uses `sysinfo 0.39.x`, which
-  requires Rust 1.95 or newer.
-- **Node.js 20+** for the Tauri browser.
-- **npm**.
-- Tauri v2 platform prerequisites.
-- Docker, optional for the headless node.
+Ready-made packages appear on the [releases page](https://github.com/onurbaydas/AlterNet/releases) once the first version is published. Until then, build from source.
 
-Clone:
+<details open>
+<summary><b>Command line tool and node</b></summary>
 
-```bash
-git clone https://github.com/onurbaydas/AlterNet.git
-cd AlterNet
-rustup update stable
-cargo check --workspace
+Needs [Rust](https://rustup.rs) and a C compiler; the right Rust version is fetched automatically.
+
+```sh
+git clone https://github.com/onurbaydas/AlterNet && cd AlterNet
+cargo install --locked --path alternet-cli     # alternet
+cargo install --locked --path alternet-node    # alternet-node
+```
+</details>
+
+<details>
+<summary><b>Desktop browser</b></summary>
+
+Needs Node.js 22 and, on Linux, the WebKitGTK development files:
+
+```sh
+# Debian / Ubuntu
+sudo apt install build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 ```
 
-If Rust reports that `sysinfo` requires a newer compiler, update the stable
-toolchain before continuing.
-
-## CLI Examples
-
-Generate an identity:
-
-```bash
-cargo run -p alternet-cli -- identity generate --password "change-me"
-```
-
-Show the current identity:
-
-```bash
-cargo run -p alternet-cli -- identity show --password "change-me"
-```
-
-Publish a site directory:
-
-```bash
-cargo run -p alternet-cli -- publish ./site \
-  --title "My AlterNet Site" \
-  --description "A serverless site" \
-  --tag blog \
-  --password "change-me"
-```
-
-The command prints an `alter://...` address.
-
-Fetch a site:
-
-```bash
-cargo run -p alternet-cli -- fetch alter://YOUR_SITE_KEY --output ./fetched
-```
-
-Pin and reseed content:
-
-```bash
-cargo run -p alternet-cli -- pin alter://YOUR_SITE_KEY
-```
-
-Manage local petnames:
-
-```bash
-cargo run -p alternet-cli -- name set alice alter://ALICE_KEY
-cargo run -p alternet-cli -- name list
-cargo run -p alternet-cli -- name resolve alice
-```
-
-Search by tag:
-
-```bash
-cargo run -p alternet-cli -- search blog
-```
-
-Run a signed WASM app:
-
-```bash
-cargo run -p alternet-cli -- app run app.wasm \
-  --manifest app.cbor \
-  --cap clock \
-  --fuel 10000000
-```
-
-## Desktop Browser
-
-```bash
+```sh
 cd alternet-browser
-npm install
-npx tauri dev
+npm ci
+npm run tauri build    # installers are written to target/release/bundle
 ```
+</details>
 
-Build:
+<details>
+<summary><b>Node in Docker</b></summary>
 
-```bash
-cd alternet-browser
-npm run build
-npx tauri build
-```
-
-The browser registers an `alter://` custom protocol handler inside Tauri. When a
-site is not present locally, the handler serves a loading page that asks the
-backend to fetch the site from the P2P network.
-
-## Headless Node
-
-Run a seed/relay daemon:
-
-```bash
-cargo run -p alternet-node -- --port 4001 --storage-quota 10G
-```
-
-Use a TOML config:
-
-```bash
-cargo run -p alternet-node -- --config alternet-node/node.example.toml
-```
-
-Example config shape:
-
-```toml
-port = 4001
-storage_quota = "10G"
-relay_enabled = true
-refresh_interval_secs = 3600
-
-[[pin]]
-uri = "alter://YOUR_SITE_KEY"
-label = "Important mirror"
-```
-
-## Docker
-
-The repository includes a Dockerfile and `docker-compose.yml` for running a
-headless daemon:
-
-```bash
+```sh
 docker compose up -d --build
+docker compose logs     # shows the node id
 ```
 
-Use Docker for seed nodes and lab deployments. For local publishing and browser
-development, native Rust and Tauri workflows are easier to debug.
+For a server with systemd, see [bootstrap/README.md](bootstrap/README.md).
+</details>
 
-## Security Status
+## Command line
 
-> **Alpha Software — Not Independently Audited**
->
-> AlterNet has NOT undergone an independent security review.
-> alter:// sites render in a sandboxed iframe (allow-scripts allow-same-origin).
-> Tauri IPC is not accessible from within the iframe.
-
-Known limitations in v0.1.0:
-
-- alter:// sites render in a sandboxed iframe (allow-scripts allow-same-origin);
-  Tauri IPC is not accessible from within the iframe. Full process isolation
-  (separate OS process per site) is planned for v0.2.0.
-- WASM app host functions (content_read, storage_write, net_request) are stubs
-  in v0.1.0.
-- Onion routing reply encryption is incomplete; use --privacy padded instead.
-- Content availability depends on seeders; no guaranteed uptime.
-
-## Security Posture
-
-Implemented foundations:
-
-- BLAKE3 content addressing.
-- Ed25519 manifest signatures.
-- monotonic manifest sequence checks.
-- libp2p Noise transport encryption.
-- Kademlia provider records.
-- local pin store and quota-aware garbage collection.
-- optional leaf content encryption.
-- petname and zone delegation signatures.
-- WASM signature verification, capability gating, and fuel limits.
-- privacy levels for clear, padded, onion, and Tor modes.
-
-Important limitations:
-
-- No independent security audit has been completed.
-- DHT records can leak what content is published, searched, or provided.
-- Petname trust is social and local, not a global identity guarantee.
-- Onion and Tor modes require careful application-layer metadata review.
-- The WASM host contains placeholder host-function implementations for some
-  capabilities.
-- Browser extraction serves fetched files locally; malicious content is still
-  content and should be treated as untrusted.
-
-See [THREAT_MODEL.md](THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
-
-## Development
-
-Rust checks:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+```sh
+alternet id                                     # your address
+alternet publish ./my-site --tag blog           # publish and stay online
+alternet publish ./my-site --encrypt            # readable only with a passphrase
+alternet cat alter://…/notes.txt                # print one page
+alternet fetch alter://… ./copy                 # download a site
+alternet pin alter://…                          # keep it and serve it to others
+alternet name set alice alter://…               # then: alternet cat alice
+alternet search blog
+alternet board post general "Hello"
 ```
 
-Browser checks:
+`--peer <address>` names a node to connect to, `--privacy tor` selects the privacy level, `--json` prints machine-readable results. `alternet help` lists everything. A data directory can be used by one program at a time.
 
-```bash
-cd alternet-browser
-npm install
-npm run build
+### Two nodes on one machine
+
+```sh
+alternet-node --data-dir /tmp/node --port 4001
+# note the "node id" it prints
+alternet --data-dir /tmp/a --peer /ip4/127.0.0.1/tcp/4001/p2p/<node id> publish ./my-site
+# in another terminal, with the address printed above
+alternet --data-dir /tmp/b --peer /ip4/127.0.0.1/tcp/4001/p2p/<node id> cat alter://…
 ```
 
-Security-sensitive changes should include tests or explicit manual verification.
-This includes changes to CID verification, manifest signing, DHT records,
-privacy routing, WASM capabilities, browser protocol handling, pinning, or
-identity storage.
+### Settings
 
-## Documentation Map
+Settings are read from `config.toml` in the data directory (`~/.alternet`), then from `ALTERNET_*` environment variables, then from the command line. [bootstrap/config.example.toml](bootstrap/config.example.toml) explains the keys.
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): protocol architecture and data flow.
-- [THREAT_MODEL.md](THREAT_MODEL.md): adversaries, mitigations, and gaps.
-- [SECURITY.md](SECURITY.md): private vulnerability reporting.
-- [CONTRIBUTING.md](CONTRIBUTING.md): contribution workflow.
-- [libp2p-community-tor/README.md](libp2p-community-tor/README.md): Tor transport
-  notes and misuse warnings.
+**Back up `~/.alternet/identity.key`.** It is your address. Nobody can restore it for you. `alternet id --set-password` protects the file with a password.
 
-## Project Status
+## Documentation
 
-AlterNet is an active prototype. The repository already contains substantial
-protocol code, tests, and user-facing tooling, but it should be hardened before
-high-risk use.
+| | |
+|---|---|
+| [Features](docs/features.md) | Everything it can do, and what is missing |
+| [Architecture](ARCHITECTURE.md) | Formats, protocols and code structure |
+| [Threat model](THREAT_MODEL.md) | What is protected against whom |
+| [Apps](docs/APPS.md) | Writing WebAssembly apps |
+| [AlterChat](docs/ALTERCHAT.md) | How the two programs work together |
+| [Running a node](bootstrap/README.md) | Installation on a server |
+| [Security](SECURITY.md) | Reporting a vulnerability |
 
-Suggested next milestones:
+## Contribute
 
-- complete end-to-end multi-node test scenarios
-- add explicit DHT record signatures where missing
-- add dependency audit tooling
-- tighten browser security boundaries and CSP
-- finish or clearly gate placeholder WASM host functions
-- document bootstrap node operations
-- run external review for publishing, naming, and routing layers
+Bug reports, translations and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test. The most useful things right now are trying AlterNet between different networks and reporting what fails, and reviewing the cryptography and the network code.
 
 ## License
 
-AlterNet is licensed under the [GNU Affero General Public License v3.0](LICENSE).
-
-## Support
-
-If you want to support decentralized, censorship-resistant publishing research,
-donations are welcome:
-
-- **Monero (XMR):** `43bMdGQAkByAkbiGkgsuGbWf5afr2RBa42swxuqe7M8ohUSVbzaFAQabDivDtLcXJwQDNztZyhMSoiFkSvsCNouV2jACZyA`
-- **Bitcoin (BTC):** `bc1q66wc9qq5w5k219ayv9mgm9jc3dkan757a7ufst`
-- **Ethereum (ETH / ERC-20):** `0xC47BDDc11F70eb48f3c261186BdAA5A16E4448D0`
+[AGPL-3.0](LICENSE). `libp2p-community-tor` is a modified copy of a separate project under the MIT license; its notices are in that directory.

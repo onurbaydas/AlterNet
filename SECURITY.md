@@ -1,74 +1,54 @@
-# Security Policy
+# Security policy
 
-AlterNet handles identities, signed publishing, DHT records, local block stores,
-browser protocol handling, and WASM execution. Please report security issues
-privately.
+## Reporting a vulnerability
 
-## Supported Versions
+Report vulnerabilities privately on GitHub:
+[Report a vulnerability](https://github.com/onurbaydas/AlterNet/security/advisories/new).
+Do not open a public issue.
 
-| Version | Supported |
+Please include:
+
+- the version or commit, and the operating system;
+- the steps or the input that trigger the problem;
+- what an attacker gains, and what they need for it.
+
+Remove passwords, keys and personal data. The report is answered there. Fixes are
+published together with a security advisory, which names you if you wish. This is
+a volunteer project: there is no guaranteed response time and no reward.
+
+## Supported versions
+
+| Version | Security fixes |
 | --- | --- |
-| `main` branch | Yes |
-| tagged pre-releases | Best effort |
-| old commits or forks | No |
+| Latest release | yes |
+| `main` | yes |
+| Older releases, `nightly` builds | no |
 
-AlterNet is alpha-stage software and has not completed an independent security
-audit.
+As long as there is no release, only `main` is supported.
 
-## Report Privately
+AlterNet has not been reviewed by an independent party. Do not rely on it where a
+failure would put somebody in danger.
 
-Please do not open a public issue for:
+## Scope
 
-- private key extraction or identity-file decryption
-- manifest signature bypass
-- CID verification bypass
-- DHT poisoning that enables impersonation
-- petname, zone delegation, or trust-edge forgery
-- browser `alter://` protocol escape
-- local file read/write through fetched content
-- WASM capability bypass
-- infinite-loop or resource-exhaustion bypass in the WASM host
-- remote crash from malformed peer data
-- Tor/privacy-mode identity leak with a practical exploit path
-- CI or release-chain compromise
+In scope is everything in this repository, for example:
 
-## What to Include
+- forged or replayed records, names or posts that are accepted;
+- content that does not match its hash or address;
+- access to files, the system or other sites from a site or an app;
+- apps that get around their permissions or limits;
+- calls of native commands from the content of a site;
+- crashes or unlimited use of resources caused by other nodes;
+- disclosure of the identity key, of passphrases or of encrypted content;
+- connections that bypass Tor, or leaks of what the privacy levels promise to
+  hide;
+- weaknesses in the build and release process.
 
-- affected commit, branch, or release
-- operating system
-- Rust and Node.js versions
-- component: core, CLI, node, browser, Docker, workflow
-- reproduction steps
-- proof-of-concept data if safe to share
-- expected impact
-- logs with secrets removed
-- whether the issue appears actively exploitable
+Out of scope:
 
-## Research Guidelines
+- limitations described in [THREAT_MODEL.md](THREAT_MODEL.md);
+- attacks that need control over the user's account or computer;
+- vulnerabilities in dependencies without an effect on AlterNet. Known ones are
+  listed with reasons in `.cargo/audit.toml`.
 
-Allowed:
-
-- local testing against your own clone
-- temporary identities and local nodes
-- controlled fuzzing
-- proof-of-concept reports shared privately
-
-Not allowed:
-
-- attacking other users or public seed nodes
-- publishing private keys, content, or logs from others
-- destructive testing against infrastructure you do not own
-- public disclosure before maintainers have had time to respond
-
-## Maintainer Response
-
-Maintainers will try to:
-
-- acknowledge the report
-- reproduce and classify the issue
-- prepare a fix or mitigation
-- coordinate disclosure timing
-- credit the reporter if requested
-
-If you are unsure whether an issue is security-sensitive, report it privately
-first.
+Only test with your own nodes and data.
