@@ -1,216 +1,127 @@
-/**
- * AlterNet Browser — Ana Uygulama
- *
- * Manifesto VI: Tarayıcıyı aç, adresi yaz, içeriği gör.
- */
-
-import { useState, useCallback, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { AddressBar } from "./components/AddressBar";
-import { BrowserContent } from "./components/BrowserContent";
-import { BrowserStatusBar, FetchStatusKind } from "./components/BrowserStatusBar";
-import { Sidebar } from "./components/Sidebar";
-import { PublishPanel } from "./components/PublishPanel";
-import { ipc } from "./lib/ipc";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BrowserWindow } from "./BrowserWindow";
+import { FailedScreen, StartingScreen, UnlockScreen } from "./components/BootScreens";
+import { Icon } from "./components/Icon";
+import { UiContext, type ToastAction, type Ui } from "./context";
+import { detectLang, saveLang, strings, type Lang } from "./i18n";
+import { api, toApiError, type AppState } from "./lib/api";
+import { applyTheme, loadTheme, type Theme } from "./lib/theme";
 
-export default function App() {
-  const [history, setHistory] = useState<string[]>([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
-  const [isLoading, setIsLoading] = useState(false);
-  const [showPublish, setShowPublish] = useState(false);
+const DemoNotice = import.meta.env.VITE_DEMO ? lazy(() => import("./demo/DemoNotice")) : null;
 
-  // Fetch status state for BrowserStatusBar
-  const [fetchStatus, setFetchStatus] = useState<FetchStatusKind>("idle");
-  const [fetchUrl, setFetchUrl] = useState("");
-  const [blocksDownloaded, setBlocksDownloaded] = useState<number | undefined>(undefined);
-  const [blocksTotal, setBlocksTotal] = useState<number | undefined>(undefined);
-  const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
+interface Toast {
+  id: number;
+  text: string;
+  action?: ToastAction;
+}
 
-  const currentUri = history[historyIndex] ?? null;
+const TOAST_MS = 6000;
+const POLL_MS = 1000;
 
-  // Listen to Tauri fetch-progress events
+export function App() {
+  const [lang, setLangState] = useState<Lang>(detectLang);
+  const [theme, setThemeState] = useState<Theme>(loadTheme);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [state, setState] = useState<AppState | null>(null);
+  const lastToast = useRef(0);
+  const t = strings(lang);
+
   useEffect(() => {
-    const unlisteners: Array<() => void> = [];
+    document.documentElement.lang = lang;
+  }, [lang]);
 
-    listen<{ uri?: string; url?: string }>("fetch-started", (event) => {
-      const url = event.payload?.uri ?? event.payload?.url ?? "";
-      setFetchUrl(url);
-      setFetchStatus("fetching");
-      setBlocksDownloaded(undefined);
-      setBlocksTotal(undefined);
-      setErrorMessage(undefined);
-    }).then((fn) => unlisteners.push(fn));
-
-    listen<{ uri?: string; url?: string; blocks_downloaded?: number; blocksDownloaded?: number; blocks_total?: number; blocksTotal?: number }>(
-      "fetch-progress",
-      (event) => {
-        const p = event.payload;
-        const downloaded = p.blocks_downloaded ?? p.blocksDownloaded;
-        const total = p.blocks_total ?? p.blocksTotal;
-        if (downloaded !== undefined) setBlocksDownloaded(downloaded);
-        if (total !== undefined) setBlocksTotal(total);
-        setFetchStatus("fetching");
-      }
-    ).then((fn) => unlisteners.push(fn));
-
-    listen<{ uri?: string; url?: string }>("fetch-complete", (_event) => {
-      setFetchStatus("loaded");
-    }).then((fn) => unlisteners.push(fn));
-
-    listen<{ uri?: string; url?: string; error?: string; message?: string; offline?: boolean }>(
-      "fetch-error",
-      (event) => {
-        const p = event.payload;
-        const msg = p.error ?? p.message ?? "Bilinmeyen hata";
-        const isOffline = p.offline === true || msg.toLowerCase().includes("peer") || msg.toLowerCase().includes("offline");
-        setErrorMessage(msg);
-        setFetchStatus(isOffline ? "offline" : "error");
-      }
-    ).then((fn) => unlisteners.push(fn));
-
-    return () => {
-      unlisteners.forEach((fn) => fn());
-    };
-  }, []);
-
-  const navigate = useCallback(
-    async (uri: string) => {
-      const trimmed = uri.trim();
-      if (!trimmed) return;
-
-      setIsLoading(true);
-
-      // Fetch durumunu sıfırla — yeni navigasyon
-      setFetchUrl(trimmed);
-      setFetchStatus("fetching");
-      setBlocksDownloaded(undefined);
-      setBlocksTotal(undefined);
-      setErrorMessage(undefined);
-
-      // Geçmişi güncelle
-      const newHistory = history.slice(0, historyIndex + 1);
-      newHistory.push(trimmed);
-      setHistory(newHistory);
-      setHistoryIndex(newHistory.length - 1);
-
-      // Arka planda çekmeyi başlat
-      try {
-        await ipc.fetchSite(trimmed);
-        // Tauri event gelmezse fallback olarak durumu güncelle
-        setFetchStatus((prev) => (prev === "fetching" ? "loaded" : prev));
-      } catch (err) {
-        // Fetch hatası: Tauri event gelmezse fallback
-        const msg = err instanceof Error ? err.message : String(err);
-        const isOffline = msg.toLowerCase().includes("peer") || msg.toLowerCase().includes("offline");
-        setErrorMessage(msg);
-        setFetchStatus((prev) => (prev === "fetching" ? (isOffline ? "offline" : "error") : prev));
-      } finally {
-        setIsLoading(false);
-      }
+  const dismiss = useCallback((id: number) => setToasts((all) => all.filter((x) => x.id !== id)), []);
+  const toast = useCallback(
+    (text: string, action?: ToastAction) => {
+      const id = ++lastToast.current;
+      setToasts((all) => [...all.slice(-2), { id, text, action }]);
+      setTimeout(() => dismiss(id), TOAST_MS);
     },
-    [history, historyIndex]
+    [dismiss],
   );
 
-  const goBack = useCallback(() => {
-    if (historyIndex > 0) setHistoryIndex((i) => i - 1);
-  }, [historyIndex]);
+  const ui = useMemo<Ui>(
+    () => ({
+      t,
+      lang,
+      setLang: (next) => {
+        saveLang(next);
+        setLangState(next);
+      },
+      theme,
+      setTheme: (next) => {
+        applyTheme(next);
+        setThemeState(next);
+      },
+      toast,
+      fail: (error) => {
+        const { code, message } = toApiError(error);
+        toast(message ? `${t.errors[code].title}: ${message}` : t.errors[code].title);
+      },
+      copy: (text) => {
+        navigator.clipboard.writeText(text).then(
+          () => toast(t.common.copied),
+          () => toast(t.common.copyFailed),
+        );
+      },
+    }),
+    [t, lang, theme, toast],
+  );
 
-  const goForward = useCallback(() => {
-    if (historyIndex < history.length - 1) setHistoryIndex((i) => i + 1);
-  }, [history, historyIndex]);
-
-  const refresh = useCallback(() => {
-    if (currentUri) {
-      ipc.fetchSite(currentUri).catch(console.error);
+  const refreshState = useCallback(async () => {
+    try {
+      setState(await api.appState());
+    } catch {
+      /* the next poll or event brings the state */
     }
-  }, [currentUri]);
+  }, []);
+
+  useEffect(() => {
+    void refreshState();
+    const stop = listen<AppState>("app-state", (event) => setState(event.payload));
+    return () => void stop.then((off) => off());
+  }, [refreshState]);
+
+  const waiting = !state || state.phase === "starting";
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(refreshState, POLL_MS);
+    return () => clearInterval(timer);
+  }, [waiting, refreshState]);
 
   return (
-    <div
-      style={{
-        height: "100vh",
-        display: "flex",
-        flexDirection: "column",
-        background:
-          "linear-gradient(135deg, var(--bg-deep) 0%, var(--bg-mid) 100%)",
-      }}
-    >
-      {/* Başlık çubuğu */}
-      <div
-        style={{
-          height: 36,
-          display: "flex",
-          alignItems: "center",
-          padding: "0 1rem",
-          background: "rgba(0,0,0,0.3)",
-          borderBottom: "1px solid var(--glass-border)",
-          userSelect: "none",
-          WebkitAppRegion: "drag" as React.CSSProperties["WebkitAppRegion"],
-          gap: "0.5rem",
-        }}
-      >
-        <span style={{ color: "var(--accent)", fontWeight: 700, fontSize: "0.85rem" }}>
-          ⬡ AlterNet
-        </span>
-        {currentUri && (
-          <span
-            className="mono truncate"
-            style={{ fontSize: "0.72rem", color: "var(--text-muted)", flex: 1 }}
-          >
-            {currentUri}
-          </span>
-        )}
-        {!currentUri && <span className="flex-spacer" />}
-        {/* Publish shortcut in title bar — not draggable region */}
-        <button
-          type="button"
-          className="btn-publish"
-          onClick={() => setShowPublish(true)}
-        >
-          + Publish
-        </button>
+    <UiContext value={ui}>
+      {waiting && <StartingScreen />}
+      {state?.phase === "locked" && <UnlockScreen onState={setState} />}
+      {state?.phase === "failed" && <FailedScreen error={state.error} onState={setState} />}
+      {state?.phase === "ready" && <BrowserWindow state={state} refreshState={refreshState} />}
+      <div className="toasts" role="status" aria-live="polite">
+        {toasts.map(({ id, text, action }) => (
+          <div key={id} className="toast">
+            <span>{text}</span>
+            {action && (
+              <button
+                type="button"
+                onClick={() => {
+                  action.run();
+                  dismiss(id);
+                }}
+              >
+                {action.label}
+              </button>
+            )}
+            <button type="button" className="toast-close" aria-label={t.common.dismiss} onClick={() => dismiss(id)}>
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        ))}
       </div>
-
-      {/* Publish panel overlay */}
-      {showPublish && (
-        <PublishPanel
-          onClose={() => setShowPublish(false)}
-          onNavigate={(uri) => {
-            setShowPublish(false);
-            navigate(uri);
-          }}
-        />
+      {DemoNotice && (
+        <Suspense>
+          <DemoNotice />
+        </Suspense>
       )}
-
-      {/* Adres çubuğu */}
-      <AddressBar
-        currentUri={currentUri ?? ""}
-        onNavigate={navigate}
-        onBack={goBack}
-        onForward={goForward}
-        onRefresh={refresh}
-        canBack={historyIndex > 0}
-        canForward={historyIndex < history.length - 1}
-        isLoading={isLoading}
-      />
-
-      {/* Fetch durum çubuğu */}
-      <BrowserStatusBar
-        status={fetchStatus}
-        url={fetchUrl}
-        blocksDownloaded={blocksDownloaded}
-        blocksTotal={blocksTotal}
-        errorMessage={errorMessage}
-      />
-
-      {/* Ana alan */}
-      <div className="app-main-area">
-        {/* İçerik — uri yoksa boş durum göster */}
-        <BrowserContent uri={currentUri} />
-
-        {/* Kenar çubuğu */}
-        <Sidebar onNavigate={navigate} />
-      </div>
-    </div>
+    </UiContext>
   );
 }
