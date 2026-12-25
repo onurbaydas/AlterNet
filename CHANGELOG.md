@@ -4,7 +4,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
 
 ## [Unreleased]
 
-The first state of the project that builds and works; it will be released as 0.2.0. Nothing written by earlier code is compatible.
+## [0.2.0] - 2026-12-25
+
+The first release. Nothing written by earlier code is compatible.
 
 ### Added
 
