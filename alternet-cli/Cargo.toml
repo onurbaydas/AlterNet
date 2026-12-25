@@ -1,19 +1,25 @@
 [package]
 name = "alternet-cli"
-version = "0.1.0"
-edition = "2024"
-description = "AlterNet command-line tool — publish, fetch, pin, resolve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command line tool for publishing and reading AlterNet sites"
+publish = false
 
 [[bin]]
-name = "alternet-cli"
+name = "alternet"
 path = "src/main.rs"
 
 [dependencies]
 alternet-core = { path = "../alternet-core" }
-clap = { version = "4", features = ["derive"] }
-tokio = { version = "1.52.3", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
-data-encoding = "2"
-ciborium = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.52.3", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3.23.0"

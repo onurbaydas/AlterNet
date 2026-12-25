@@ -1,33 +1,33 @@
 # libp2p Community Tor Transport
 
 This directory contains the vendored `libp2p-community-tor` transport used by
-AlterNet for Tor-backed libp2p experiments.
+AlterNet to experiment with Tor-backed libp2p connections.
 
-The crate originates from community work around `libp2p-tor` and is built on top
-of Arti. It allows libp2p transports to dial TCP listeners through Tor.
+The crate originates from the community `libp2p-tor` work and is built on top of
+Arti. It allows libp2p to dial TCP listeners through the Tor network.
 
 ## Why It Is Vendored Here
 
-AlterNet has privacy-routing modes that need a reviewable Tor path. Vendoring
-the transport keeps the exact implementation visible to repository reviewers and
-allows integration notes to live beside the code that uses it.
+AlterNet needs a reviewable Tor transport path while its networking model is
+still evolving. Vendoring the crate makes it easier to audit changes together
+with the rest of the repository and to keep protocol experiments reproducible.
 
-## Misuse Warning
+## Important Misuse Warning
 
-Tor transport alone does not make an AlterNet node anonymous.
+Tor transport does not automatically make a libp2p application anonymous.
 
-The application can still leak identity through:
+Privacy can still be lost through:
 
-- stable libp2p peer IDs
-- Identify protocol information
-- DHT provider records
-- manifest publication records
-- tag and petname records
+- libp2p Identify data
+- stable peer IDs
+- DHT records
+- application-level metadata
 - bootstrap choices
-- request timing and volume
-- direct TCP listeners enabled in parallel
+- timing and traffic volume
+- direct transports enabled at the same time
 
-Treat Tor as one layer, not a complete privacy proof.
+Use this transport only after reviewing what the application reveals above the
+transport layer.
 
 ## Minimal Example
 
@@ -43,27 +43,26 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-## AlterNet Integration
+## Runtime Notes
 
-`alternet-core/src/network.rs` enables this transport when
-`AlterNetConfig.tor_enabled` is true. The transport is upgraded through libp2p,
-authenticated with Noise, and multiplexed with Yamux.
+- Uses Tokio.
+- Uses rustls-compatible Arti runtime components.
+- Tor bootstrap can be slow and should be surfaced clearly in UI/CLI flows.
+- A Tor path should be paired with careful application-layer privacy review.
 
-Before relying on Tor mode for sensitive use, audit:
+## AlterNet Integration Notes
+
+`alternet-core/src/network.rs` creates a Tor transport when
+`NetworkPrivacyConfig.proxy_mode` is `Tor`. The transport is upgraded through
+libp2p and authenticated with Noise before Yamux multiplexing.
+
+Before treating Tor mode as a strong privacy guarantee, audit:
 
 - whether Identify should be disabled or minimized
 - which DHT records are published
-- whether provider records reveal the content being served
-- whether direct listeners remain reachable
-- how bootstrap peers are selected
-- whether the same peer ID is reused across privacy contexts
-
-## Runtime Notes
-
-- Tor bootstrap can take time.
-- The transport uses Tokio-compatible Arti runtime components.
-- Tor mode should expose clear status to users and operators.
-- Privacy claims should be tested against real traffic captures.
+- whether direct listeners remain enabled
+- how bootstrap nodes are selected
+- whether peer IDs should be rotated for specific use cases
 
 ## License
 

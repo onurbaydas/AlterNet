@@ -1,7 +1,8 @@
 [package]
 name = "alternet-fuzz"
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
+license = "AGPL-3.0-only"
 publish = false
 
 [package.metadata]
@@ -9,17 +10,49 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-alternet-core = { path = "../alternet-core" }
-ciborium = "0.2"
-
-[[bin]]
-name = "fuzz_manifest_deserialize"
-path = "fuzz_targets/fuzz_manifest_deserialize.rs"
-test = false
-doc = false
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+# The embedded Tor client is not a fuzzing target and takes long to compile.
+alternet-core = { path = "../alternet-core", default-features = false }
 
 [[bin]]
 name = "fuzz_alter_uri"
 path = "fuzz_targets/fuzz_alter_uri.rs"
 test = false
 doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_node"
+path = "fuzz_targets/fuzz_node.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_record"
+path = "fuzz_targets/fuzz_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_exchange"
+path = "fuzz_targets/fuzz_exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_app_manifest"
+path = "fuzz_targets/fuzz_app_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_app_wasm"
+path = "fuzz_targets/fuzz_app_wasm.rs"
+test = false
+doc = false
+bench = false

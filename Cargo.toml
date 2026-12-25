@@ -5,8 +5,26 @@ members = [
     "alternet-node",
     "alternet-browser/src-tauri",
 ]
-# The fuzz crate is intentionally excluded from the normal workspace build.
-# It requires the nightly toolchain and cargo-fuzz.  Build it with:
-#   cargo +nightly fuzz run fuzz_manifest_deserialize -- -max_total_time=60
+# The fuzz crate needs a nightly toolchain and cargo-fuzz. Build it with:
+#   cargo +nightly fuzz run fuzz_alter_uri -- -max_total_time=60
 exclude = ["fuzz"]
-resolver = "2"
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.96"
+license = "AGPL-3.0-only"
+repository = "https://github.com/onurbaydas/AlterNet"
+
+# Full debug info for hundreds of dependencies makes target/debug huge. Keep
+# line tables for our own crates (readable backtraces) and none for the rest.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"
