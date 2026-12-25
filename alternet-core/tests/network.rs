@@ -301,3 +301,54 @@ async fn tor_mode_never_falls_back_to_direct_connections() {
     assert!(client.go_online().await.is_err());
     assert!(client.node().is_err());
 }
+
+/// AlterChat and other libp2p programs are found by the same local discovery.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_programs_are_not_peers() {
+    use libp2p::futures::StreamExt;
+    use libp2p::{Multiaddr, SwarmBuilder, identify, noise, swarm::SwarmEvent, tcp, yamux};
+
+    let node = peer(&[]).await;
+    let target: Multiaddr = address(&node.client).await.parse().unwrap();
+    let mut other = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|key| {
+            identify::Behaviour::new(identify::Config::new(
+                "/alterchat/1.0.0".into(),
+                key.public(),
+            ))
+        })
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+
+    // The second attempt is refused as well.
+    for _ in 0..2 {
+        other.dial(target.clone()).unwrap();
+        let closed = async {
+            loop {
+                match other.select_next_some().await {
+                    SwarmEvent::ConnectionClosed { .. } => break,
+                    SwarmEvent::OutgoingConnectionError { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .expect("the connection stays open");
+        let status = node.client.node().unwrap().status().await.unwrap();
+        assert!(status.peers.is_empty());
+    }
+
+    // Real nodes still connect.
+    let _second = peer(&[&node]).await;
+    let status = node.client.node().unwrap().status().await.unwrap();
+    assert_eq!(status.peers.len(), 1);
+}
