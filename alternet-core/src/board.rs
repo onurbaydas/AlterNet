@@ -1,234 +1,362 @@
-//! # AlterNet CRDT Board — Merkezi Koordinasyonsuz Ortak Durum (L7)
+//! Boards: public discussion threads without a server.
 //!
-//! Automerge CRDT üzerine forum/wiki/pano için genel, çakışmasız ortak durum.
-//! İki kullanıcı aynı anda yazabilir; merge ettiklerinde her ikisi de aynı sonuca
-//! yakınsar — merkezi sunucu veya koordinatör gerekmez.
-//!
-//! **Manifesto I:** Ortak durum için merkezi koordinasyon yoktur (CRDT yakınsaması).
-//! **Manifesto II:** Her replika eşittir; herkes yazabilir, herkes merge edebilir.
-//! **Manifesto IV:** Girdiler yazar imzasıyla ilişkilendirilebilir (üst katman).
-//!
-//! `crdt.rs` (AlterChat'ten gelen chat-spesifik Room) deseninden uyarlanmıştır;
-//! burada genel bir "entry" modeli sunulur (forum başlığı, wiki sayfası, pano notu).
-//!
-//! ## Tehdit Modeli
-//! - **Korunan:** Eşzamanlı düzenleme çakışması (Automerge CRDT determinist merge)
-//! - **Sınır:** İçerik moderasyonu yok (Manifesto I) — spam filtresi üst katman/WoT işi
-//! - **Sınır:** Girdi özgünlüğü için ayrıca imza gerekir (board kendisi imza zorlamaz)
+//! A board is a grow-only set of posts identified by its name. Every post is
+//! signed by its author and carries a small proof of work. Because merging is a
+//! set union, replicas that have seen the same posts are identical, no matter in
+//! which order they arrived. Nobody can delete a post for everyone; hiding an
+//! author is a local decision.
 
-use automerge::{AutoCommit, ObjType, ROOT, ReadDoc, transaction::Transactable};
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::error::{AlterNetError, Result};
+use crate::identity::{self, Author};
+use crate::record::is_valid_name;
+use crate::types::Cid;
+use crate::util::{create_private_dir, encode, load_state, now_secs, save_state};
+use libp2p::identity::Keypair;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
-/// Bir board girdisi (forum mesajı / wiki revizyonu / pano notu).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoardEntry {
-    /// Girdi kimliği (yazar tarafından üretilen benzersiz id).
-    pub id: String,
-    /// Yazarın `alter://` adresi veya pubkey hex'i.
-    pub author: String,
-    /// Başlık (forum konusu / wiki sayfa adı).
+/// Leading zero bits required of a post id (about 65 000 hashes, a few milliseconds).
+pub const POW_BITS: u32 = 16;
+pub const MAX_TITLE: usize = 200;
+pub const MAX_BODY: usize = 8 * 1024;
+/// Posts kept per board; the oldest are dropped first.
+pub const MAX_POSTS: usize = 2000;
+/// Posts kept per author and board, so one author cannot push everyone else out.
+pub const MAX_POSTS_PER_AUTHOR: usize = 200;
+/// Text kept per board.
+pub const MAX_BOARD_BYTES: usize = 4 * 1024 * 1024;
+const SIGNING_DOMAIN: &str = "alternet board post v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Post {
+    pub board: String,
+    pub author: Author,
+    /// Post this one replies to.
+    pub parent: Option<Cid>,
     pub title: String,
-    /// İçerik gövdesi.
     pub body: String,
-    /// Oluşturulma zamanı (unix epoch ms).
-    pub timestamp: i64,
+    pub created_at: u64,
+    pub nonce: u64,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
 }
 
-/// CRDT tabanlı board: çakışmasız, dağıtık, merkeziz ortak durum.
-pub struct CrdtBoard {
-    pub id: String,
-    doc: AutoCommit,
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-impl CrdtBoard {
-    /// Yeni boş board.
-    pub fn new(id: impl Into<String>) -> Self {
-        let mut doc = AutoCommit::new();
-        doc.put_object(ROOT, "entries", ObjType::List).unwrap();
-        Self { id: id.into(), doc }
-    }
-
-    /// Serialize edilmiş board'dan yükle.
-    pub fn load(id: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
-        let doc = AutoCommit::load(bytes).map_err(|e| e.to_string())?;
-        Ok(Self { id: id.into(), doc })
-    }
-
-    /// Board'u serialize et (P2P paylaşım / disk için).
-    pub fn save(&mut self) -> Vec<u8> {
-        self.doc.save()
-    }
-
-    /// Yeni bir girdi ekle.
-    ///
-    /// `id` yazar tarafından üretilir (örn. rastgele veya içerik hash'i); CRDT
-    /// determinist merge'i sayesinde eşzamanlı eklemeler çakışmaz.
-    pub fn add_entry(
-        &mut self,
-        id: &str,
-        author: &str,
+impl Post {
+    /// Creates, mines and signs a post. CPU-bound: call from a blocking context.
+    pub fn create(
+        keypair: &Keypair,
+        board: &str,
+        parent: Option<Cid>,
         title: &str,
         body: &str,
-    ) -> Result<(), String> {
-        let entries = self
-            .doc
-            .get(ROOT, "entries")
-            .map_err(|e| e.to_string())?
-            .ok_or("entries listesi yok")?
-            .1;
-
-        let idx = self.doc.length(&entries);
-        let obj = self
-            .doc
-            .insert_object(&entries, idx, ObjType::Map)
-            .map_err(|e| e.to_string())?;
-
-        self.doc.put(&obj, "id", id).map_err(|e| e.to_string())?;
-        self.doc.put(&obj, "author", author).map_err(|e| e.to_string())?;
-        self.doc.put(&obj, "title", title).map_err(|e| e.to_string())?;
-        self.doc.put(&obj, "body", body).map_err(|e| e.to_string())?;
-        self.doc.put(&obj, "timestamp", now_ms()).map_err(|e| e.to_string())?;
-        self.doc.commit();
-        Ok(())
-    }
-
-    /// Başka bir replikanın board'unu merge et (P2P yakınsama).
-    ///
-    /// Manifesto I: Merkezi koordinasyon olmadan iki replika aynı duruma yakınsar.
-    pub fn merge(&mut self, other_bytes: &[u8]) -> Result<(), String> {
-        let mut other = AutoCommit::load(other_bytes).map_err(|e| e.to_string())?;
-        self.doc.merge(&mut other).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    /// Tüm girdileri döndür.
-    pub fn entries(&self) -> Result<Vec<BoardEntry>, String> {
-        let mut result = Vec::new();
-        let Some((_, entries)) = self.doc.get(ROOT, "entries").map_err(|e| e.to_string())? else {
-            return Ok(result);
+    ) -> Result<Self> {
+        let mut post = Self {
+            board: board.to_string(),
+            author: Author::from_keypair(keypair),
+            parent,
+            title: title.trim().to_string(),
+            body: body.trim().to_string(),
+            created_at: now_secs(),
+            nonce: 0,
+            signature: Vec::new(),
         };
-        let len = self.doc.length(&entries);
-        for i in 0..len {
-            if let Some((_, obj)) = self.doc.get(&entries, i).map_err(|e| e.to_string())? {
-                let get_str = |k: &str| {
-                    self.doc
-                        .get(&obj, k)
-                        .ok()
-                        .flatten()
-                        .and_then(|(v, _)| v.to_str().map(|s| s.to_string()))
-                        .unwrap_or_default()
-                };
-                let timestamp = self
-                    .doc
-                    .get(&obj, "timestamp")
-                    .ok()
-                    .flatten()
-                    .and_then(|(v, _)| v.to_i64())
-                    .unwrap_or(0);
-                result.push(BoardEntry {
-                    id: get_str("id"),
-                    author: get_str("author"),
-                    title: get_str("title"),
-                    body: get_str("body"),
-                    timestamp,
-                });
-            }
+        post.check_fields()?;
+        let prefix = post.prefix_hasher()?;
+        while leading_zeros(&id_with(&prefix, post.nonce)) < POW_BITS {
+            post.nonce += 1;
         }
-        Ok(result)
+        post.signature = identity::sign(keypair, SIGNING_DOMAIN, &post.id()?.0)?;
+        Ok(post)
     }
 
-    /// Girdi sayısı.
+    fn prefix_hasher(&self) -> Result<blake3::Hasher> {
+        let mut hasher = blake3::Hasher::new_derive_key("alternet board post id v1");
+        hasher.update(&encode(&(
+            &self.board,
+            &self.author,
+            &self.parent,
+            &self.title,
+            &self.body,
+            self.created_at,
+        ))?);
+        Ok(hasher)
+    }
+
+    pub fn id(&self) -> Result<Cid> {
+        Ok(id_with(&self.prefix_hasher()?, self.nonce))
+    }
+
+    fn text_len(&self) -> usize {
+        self.title.len() + self.body.len()
+    }
+
+    fn check_fields(&self) -> Result<()> {
+        let fail = |what: &str| Err(AlterNetError::InvalidInput(what.to_string()));
+        if !is_valid_name(&self.board) {
+            return fail("board names are 1-40 characters: a-z, 0-9, `-` and `_`");
+        }
+        if self.body.is_empty() {
+            return fail("the message is empty");
+        }
+        if self.title.len() > MAX_TITLE || self.body.len() > MAX_BODY {
+            return fail("the message is too long");
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<Cid> {
+        self.check_fields()?;
+        if self.created_at > now_secs() + 600 {
+            return Err(AlterNetError::RecordRejected("dated in the future".into()));
+        }
+        let id = self.id()?;
+        if leading_zeros(&id) < POW_BITS {
+            return Err(AlterNetError::RecordRejected(
+                "missing proof of work".into(),
+            ));
+        }
+        identity::verify(&self.author, SIGNING_DOMAIN, &id.0, &self.signature)?;
+        Ok(id)
+    }
+}
+
+fn id_with(prefix: &blake3::Hasher, nonce: u64) -> Cid {
+    let mut hasher = prefix.clone();
+    hasher.update(&nonce.to_le_bytes());
+    Cid(*hasher.finalize().as_bytes())
+}
+
+fn leading_zeros(id: &Cid) -> u32 {
+    let mut zeros = 0;
+    for byte in id.0 {
+        zeros += byte.leading_zeros();
+        if byte != 0 {
+            break;
+        }
+    }
+    zeros
+}
+
+/// The posts of one board, sorted by time and id.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Board {
+    posts: BTreeMap<(u64, Cid), Post>,
+}
+
+impl Board {
+    /// Adds a verified post. Returns whether it was new.
+    pub fn insert(&mut self, post: Post) -> Result<bool> {
+        let id = post.verify()?;
+        let key = (post.created_at, id);
+        if self.posts.contains_key(&key) {
+            return Ok(false);
+        }
+        let author = post.author;
+        self.posts.insert(key, post);
+        let own: Vec<_> = self
+            .posts
+            .iter()
+            .filter(|(_, p)| p.author == author)
+            .map(|(k, _)| *k)
+            .collect();
+        if own.len() > MAX_POSTS_PER_AUTHOR {
+            self.posts.remove(&own[0]);
+        }
+        let mut bytes: usize = self.posts.values().map(Post::text_len).sum();
+        while self.posts.len() > MAX_POSTS || bytes > MAX_BOARD_BYTES {
+            let Some((_, dropped)) = self.posts.pop_first() else {
+                break;
+            };
+            bytes -= dropped.text_len();
+        }
+        Ok(self.posts.contains_key(&key))
+    }
+
+    pub fn posts(&self) -> impl DoubleEndedIterator<Item = (&Cid, &Post)> {
+        self.posts.iter().map(|((_, id), post)| (id, post))
+    }
+
     pub fn len(&self) -> usize {
-        self.doc
-            .get(ROOT, "entries")
-            .ok()
-            .flatten()
-            .map(|(_, e)| self.doc.length(&e))
-            .unwrap_or(0)
+        self.posts.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.posts.is_empty()
     }
 }
 
-// ═══════════════════════════════════════════════
-// Tests
-// ═══════════════════════════════════════════════
+/// Boards this device follows. Only these are stored and served to others.
+#[derive(Debug, Default)]
+pub struct BoardStore {
+    dir: PathBuf,
+    boards: BTreeMap<String, Board>,
+    hidden: BTreeSet<Author>,
+}
+
+pub const MAX_BOARDS: usize = 64;
+
+impl BoardStore {
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        create_private_dir(&dir)?;
+        let names: BTreeSet<String> = load_state(&dir.join("FOLLOWED"))?;
+        let mut boards = BTreeMap::new();
+        for name in names.into_iter().filter(|n| is_valid_name(n)) {
+            let board = load_state(&dir.join(format!("{name}.board")))?;
+            boards.insert(name, board);
+        }
+        let hidden = load_state(&dir.join("HIDDEN"))?;
+        Ok(Self {
+            dir,
+            boards,
+            hidden,
+        })
+    }
+
+    fn save_followed(&self) -> Result<()> {
+        let names: BTreeSet<&String> = self.boards.keys().collect();
+        save_state(&self.dir.join("FOLLOWED"), &names)
+    }
+
+    fn save_board(&self, name: &str) -> Result<()> {
+        save_state(&self.dir.join(format!("{name}.board")), &self.boards[name])
+    }
+
+    pub fn follow(&mut self, name: &str) -> Result<()> {
+        if !is_valid_name(name) {
+            return Err(AlterNetError::InvalidInput(
+                "board names are 1-40 characters: a-z, 0-9, `-` and `_`".into(),
+            ));
+        }
+        if self.boards.contains_key(name) {
+            return Ok(());
+        }
+        if self.boards.len() >= MAX_BOARDS {
+            return Err(AlterNetError::InvalidInput(format!(
+                "at most {MAX_BOARDS} boards can be followed"
+            )));
+        }
+        self.boards.insert(name.to_string(), Board::default());
+        self.save_board(name)?;
+        self.save_followed()
+    }
+
+    pub fn unfollow(&mut self, name: &str) -> Result<bool> {
+        let removed = self.boards.remove(name).is_some();
+        if removed {
+            self.save_followed()?;
+            let _ = std::fs::remove_file(self.dir.join(format!("{name}.board")));
+        }
+        Ok(removed)
+    }
+
+    pub fn followed(&self) -> Vec<String> {
+        self.boards.keys().cloned().collect()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Board> {
+        self.boards.get(name)
+    }
+
+    /// Merges posts into a followed board. Invalid posts and posts of hidden
+    /// authors are skipped. Returns how many were new.
+    pub fn merge(&mut self, name: &str, posts: Vec<Post>) -> Result<usize> {
+        let Some(board) = self.boards.get_mut(name) else {
+            return Ok(0);
+        };
+        let mut added = 0;
+        for post in posts {
+            if post.board != name || self.hidden.contains(&post.author) {
+                continue;
+            }
+            match board.insert(post) {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                Err(e) => tracing::debug!("ignoring invalid post: {e}"),
+            }
+        }
+        if added > 0 {
+            self.save_board(name)?;
+        }
+        Ok(added)
+    }
+
+    pub fn hide(&mut self, author: Author, hidden: bool) -> Result<()> {
+        if hidden {
+            self.hidden.insert(author);
+            let names: Vec<String> = self.boards.keys().cloned().collect();
+            for name in names {
+                let board = self.boards.get_mut(&name).expect("listed above");
+                board.posts.retain(|_, p| p.author != author);
+                self.save_board(&name)?;
+            }
+        } else {
+            self.hidden.remove(&author);
+        }
+        save_state(&self.dir.join("HIDDEN"), &self.hidden)
+    }
+
+    pub fn hidden(&self) -> impl Iterator<Item = &Author> {
+        self.hidden.iter()
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn add_and_read_entries() {
-        let mut board = CrdtBoard::new("forum-1");
-        board.add_entry("e1", "alice", "Merhaba", "İlk konu").unwrap();
-        board.add_entry("e2", "bob", "Selam", "İkinci konu").unwrap();
-
-        let entries = board.entries().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].title, "Merhaba");
-        assert_eq!(entries[1].author, "bob");
+    fn post(kp: &Keypair, body: &str) -> Post {
+        Post::create(kp, "general", None, "", body).unwrap()
     }
 
     #[test]
-    fn save_load_round_trip() {
-        let mut board = CrdtBoard::new("wiki");
-        board.add_entry("p1", "alice", "Anasayfa", "İçerik").unwrap();
-        let bytes = board.save();
-
-        let loaded = CrdtBoard::load("wiki", &bytes).unwrap();
-        let entries = loaded.entries().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].body, "İçerik");
+    fn replicas_converge_in_any_order() {
+        let (a, b) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let posts = [post(&a, "one"), post(&b, "two"), post(&a, "three")];
+        let (mut x, mut y) = (Board::default(), Board::default());
+        for p in &posts {
+            assert!(x.insert(p.clone()).unwrap());
+            assert!(!x.insert(p.clone()).unwrap());
+        }
+        for p in posts.iter().rev() {
+            y.insert(p.clone()).unwrap();
+        }
+        assert!(x.posts().eq(y.posts()));
+        assert_eq!(x.len(), 3);
     }
 
     #[test]
-    fn concurrent_edits_converge() {
-        // İki replika bağımsız girdiler ekler, sonra merge eder → ikisi de yakınsar.
-        // Manifesto I: merkezi koordinasyon olmadan tutarlılık.
-        //
-        // CRDT deseni: her iki replika AYNI genesis dokümandan başlar (ortak nesne
-        // kimlikleri). Bir yayıncı board'u kurar, diğerleri o bytes'tan load eder.
-        let genesis = CrdtBoard::new("board").save();
-        let mut alice = CrdtBoard::load("board", &genesis).unwrap();
-        let mut bob = CrdtBoard::load("board", &genesis).unwrap();
-
-        alice.add_entry("a1", "alice", "Alice'in konusu", "...").unwrap();
-        bob.add_entry("b1", "bob", "Bob'un konusu", "...").unwrap();
-
-        // Karşılıklı merge
-        let alice_bytes = alice.save();
-        let bob_bytes = bob.save();
-        alice.merge(&bob_bytes).unwrap();
-        bob.merge(&alice_bytes).unwrap();
-
-        // Her iki replika da iki girdiyi de görmeli
-        let alice_entries = alice.entries().unwrap();
-        let bob_entries = bob.entries().unwrap();
-        assert_eq!(alice_entries.len(), 2);
-        assert_eq!(bob_entries.len(), 2);
-
-        // Aynı id kümesine yakınsama
-        let mut alice_ids: Vec<String> = alice_entries.iter().map(|e| e.id.clone()).collect();
-        let mut bob_ids: Vec<String> = bob_entries.iter().map(|e| e.id.clone()).collect();
-        alice_ids.sort();
-        bob_ids.sort();
-        assert_eq!(alice_ids, bob_ids, "iki replika aynı girdilere yakınsamalı");
+    fn forged_or_unmined_posts_are_rejected() {
+        let kp = Keypair::generate_ed25519();
+        let good = post(&kp, "hello");
+        let mut edited = good.clone();
+        edited.body = "changed".into();
+        let mut stolen = good.clone();
+        stolen.author = Author::from_keypair(&Keypair::generate_ed25519());
+        let mut nonce = good.clone();
+        nonce.nonce += 1;
+        for bad in [edited, stolen, nonce] {
+            assert!(Board::default().insert(bad).is_err());
+        }
+        assert!(Post::create(&kp, "general", None, "", "  ").is_err());
+        assert!(Post::create(&kp, "Bad Name", None, "", "x").is_err());
     }
 
     #[test]
-    fn empty_board() {
-        let board = CrdtBoard::new("empty");
-        assert!(board.is_empty());
-        assert_eq!(board.entries().unwrap().len(), 0);
+    fn store_only_accepts_followed_boards_and_hides_authors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boards");
+        let kp = Keypair::generate_ed25519();
+        let mut store = BoardStore::open(path.clone()).unwrap();
+        assert_eq!(store.merge("general", vec![post(&kp, "x")]).unwrap(), 0);
+        store.follow("general").unwrap();
+        assert_eq!(store.merge("general", vec![post(&kp, "x")]).unwrap(), 1);
+        store.follow("other").unwrap();
+        assert_eq!(store.merge("other", vec![post(&kp, "y")]).unwrap(), 0);
+        let mut store = BoardStore::open(path).unwrap();
+        assert_eq!(store.get("general").unwrap().len(), 1);
+        store.hide(Author::from_keypair(&kp), true).unwrap();
+        assert_eq!(store.get("general").unwrap().len(), 0);
+        assert_eq!(store.merge("general", vec![post(&kp, "z")]).unwrap(), 0);
     }
 }

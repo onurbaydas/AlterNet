@@ -1,34 +1,24 @@
+//! `alter://` addresses, as typed by users and found in pages.
 #![no_main]
 
-// Fuzz target: parse arbitrary bytes as an alter:// URI.
-//
-// parse_alter_uri (alternet-core/src/naming.rs) splits an "alter://" URI into a
-// base address and an optional subpath.  identity::alter_uri_to_pubkey
-// (alternet-core/src/identity.rs) is then called on the base part when the
-// PetnameStore tries to resolve a self-certifying address.
-//
-// The goal is to confirm that neither parse_alter_uri nor the follow-on pubkey
-// decoding panics on arbitrary input.
-//
-// To run:
-//   cargo +nightly fuzz run fuzz_alter_uri -- -max_total_time=60
-
+use alternet_core::names::{Address, Root, percent_decode, percent_encode, site_uri};
 use libfuzzer_sys::fuzz_target;
-use alternet_core::naming::parse_alter_uri;
-use alternet_core::identity::alter_uri_to_pubkey;
 
-fuzz_target!(|data: &[u8]| {
-    // Only work with valid UTF-8 — the URI parsing functions take &str.
-    let s = match std::str::from_utf8(data) {
-        Ok(s) => s,
-        Err(_) => return,
+fuzz_target!(|text: &str| {
+    if let Some(decoded) = percent_decode(text) {
+        let encoded = percent_encode(&decoded, b"/");
+        assert_eq!(percent_decode(&encoded).as_deref(), Some(&*decoded));
+    }
+    let Ok(address) = Address::parse(text) else {
+        return;
     };
-
-    // Exercise the URI parser — returns Err on malformed input, must not panic.
-    if let Ok((base_uri, _subpath)) = parse_alter_uri(s) {
-        // If parsing succeeded, also attempt pubkey extraction from the base URI.
-        // alter_uri_to_pubkey decodes a base32-encoded Ed25519 public key; it must
-        // not panic on arbitrary (but valid-UTF-8) content.
-        let _ = alter_uri_to_pubkey(&base_uri);
+    assert!(address.path.starts_with('/'));
+    assert!(!address.path.contains('\0'));
+    // The address shown for a site must lead back to the same key.
+    if let Root::Key(author) = &address.root {
+        let uri = site_uri(author, &address.path);
+        let again = Address::parse(&uri).expect("own addresses are valid");
+        assert_eq!(again.root, address.root);
+        assert!(again.subnames.is_empty());
     }
 });

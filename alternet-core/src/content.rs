@@ -1,566 +1,711 @@
-//! # AlterNet AlterFS — İçerik Adresli Dağıtık Depolama (L3)
-//!
-//! BLAKE3 hash ile içerik adresleme, Merkle DAG yapısı ve dosya sistemi tabanlı blok deposu.
-//!
-//! **Manifesto III:** Her bloğun hash'i anında doğrulanır — sahte içerik enjeksiyonu imkânsızdır.
-//! **Manifesto II:** Her cihaz kendi deposunu yönetir; disk kotası kullanıcı tarafından belirlenir.
-//!
-//! ## Tehdit Modeli
-//! - **Korunan:** İçerik bütünlüğü (BLAKE3 hash doğrulaması — SHA-3 benzeri güvenlik)
-//! - **Korunan:** Sahte blok enjeksiyonu (CID = BLAKE3(veri), matematiksel garanti)
-//! - **Sınır:** DHT üzerinde içerik enumerasyonu mümkün (provider records herkese açık)
+//! Block storage and the conversion between directories and content graphs.
 
 use crate::error::{AlterNetError, Result};
-use crate::types::{Cid, DagNode, DirEntry, CHUNK_SIZE};
+use crate::types::{
+    CHUNK_SIZE, Cid, DirEntry, MAX_BLOCK_SIZE, MAX_DEPTH, MAX_DIR_ENTRIES, MAX_LINKS,
+    MAX_SITE_BLOCKS, Node, is_safe_name,
+};
+use crate::util::{encode, write_atomic};
+use crate::{crypto, util};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tokio::io::AsyncReadExt;
 
-// ═══════════════════════════════════════════════
-// BlockStore Trait
-// ═══════════════════════════════════════════════
-
-/// Blok deposu soyutlaması.
-///
-/// Manifesto II: "Her cihaz kendi deposunu yönetir."
+/// Where blocks are read from: the local store, or the store backed by the network.
 #[async_trait]
-pub trait BlockStore: Send + Sync {
-    async fn put(&self, data: &[u8]) -> Result<Cid>;
-    async fn get(&self, cid: &Cid) -> Result<Option<Vec<u8>>>;
-    async fn has(&self, cid: &Cid) -> Result<bool>;
-    async fn delete(&self, cid: &Cid) -> Result<()>;
-    async fn list_cids(&self) -> Result<Vec<Cid>>;
-    async fn total_size(&self) -> Result<u64>;
+pub trait BlockSource: Send + Sync {
+    /// Returns the verified block, or [`AlterNetError::BlockNotFound`].
+    async fn block(&self, cid: &Cid) -> Result<Vec<u8>>;
 }
 
-// ═══════════════════════════════════════════════
-// FsBlockStore
-// ═══════════════════════════════════════════════
-
-/// Dosya sistemi tabanlı blok deposu.
-///
-/// Her blok `<root>/<2-char-prefix>/<full-cid-hex>` konumunda saklanır.
-/// Sharding, büyük depolarda dizin performansını korur.
-pub struct FsBlockStore {
+/// Block store on the file system: `<root>/<first two hex digits>/<cid>`.
+pub struct BlockStore {
     root: PathBuf,
+    /// Upper bound for the sum of all blocks, in bytes.
     quota: u64,
+    index: Mutex<Index>,
 }
 
-impl FsBlockStore {
-    pub async fn new(root: PathBuf, quota: u64) -> Result<Self> {
-        tokio::fs::create_dir_all(&root).await?;
-        Ok(Self { root, quota })
-    }
-
-    /// Blok dosyasının tam yolunu döndür.
-    pub fn block_path(&self, cid: &Cid) -> PathBuf {
-        let hex = cid.to_hex();
-        self.root.join(&hex[..2]).join(&hex)
-    }
+#[derive(Default)]
+struct Index {
+    sizes: HashMap<Cid, u64>,
+    used: u64,
 }
 
-#[async_trait]
-impl BlockStore for FsBlockStore {
-    async fn put(&self, data: &[u8]) -> Result<Cid> {
-        let cid = Cid::from_data(data);
-        let path = self.block_path(&cid);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        if !path.exists() {
-            if self.quota > 0 {
-                let current = self.total_size().await?;
-                if current + data.len() as u64 > self.quota {
-                    return Err(AlterNetError::QuotaExceeded {
-                        used: current,
-                        quota: self.quota,
-                    });
+impl BlockStore {
+    /// Opens the store and indexes the blocks already present.
+    pub fn open(root: PathBuf, quota: u64) -> Result<Self> {
+        util::create_private_dir(&root)?;
+        let mut index = Index::default();
+        for shard in std::fs::read_dir(&root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(shard.path())? {
+                let file = file?;
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if let Ok(cid) = name.parse::<Cid>() {
+                    let size = file.metadata()?.len();
+                    index.used += size;
+                    index.sizes.insert(cid, size);
+                } else if name.starts_with(".tmp-") {
+                    // Left over from an interrupted write.
+                    let _ = std::fs::remove_file(file.path());
                 }
             }
-            tokio::fs::write(&path, data).await?;
         }
-        Ok(cid)
+        Ok(Self {
+            root,
+            quota,
+            index: Mutex::new(index),
+        })
     }
 
-    async fn get(&self, cid: &Cid) -> Result<Option<Vec<u8>>> {
-        let path = self.block_path(cid);
-        if !path.exists() {
+    fn index(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.index.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn path(&self, cid: &Cid) -> PathBuf {
+        let hex = cid.to_string();
+        self.root.join(&hex[..2]).join(hex)
+    }
+
+    pub fn quota(&self) -> u64 {
+        self.quota
+    }
+
+    pub fn used(&self) -> u64 {
+        self.index().used
+    }
+
+    pub fn has(&self, cid: &Cid) -> bool {
+        self.index().sizes.contains_key(cid)
+    }
+
+    pub fn cids(&self) -> Vec<Cid> {
+        self.index().sizes.keys().copied().collect()
+    }
+
+    pub async fn put(&self, data: Vec<u8>) -> Result<Cid> {
+        if data.len() > MAX_BLOCK_SIZE {
+            return Err(AlterNetError::InvalidInput("block is too large".into()));
+        }
+        let cid = Cid::of(&data);
+        let size = data.len() as u64;
+        {
+            // Reserve the space first, so parallel writers cannot exceed the quota.
+            let mut index = self.index();
+            if index.sizes.contains_key(&cid) {
+                return Ok(cid);
+            }
+            if index.used + size > self.quota {
+                return Err(AlterNetError::QuotaExceeded {
+                    used: index.used,
+                    quota: self.quota,
+                });
+            }
+            index.used += size;
+        }
+        let path = self.path(&cid);
+        let written = tokio::task::spawn_blocking(move || write_atomic(&path, &data))
+            .await
+            .map_err(|e| AlterNetError::Io(std::io::Error::other(e)))
+            .and_then(|r| r);
+        let mut index = self.index();
+        // A parallel writer of the same block may have counted it already.
+        if written.is_err() || index.sizes.insert(cid, size).is_some() {
+            index.used -= size;
+        }
+        written.map(|()| cid)
+    }
+
+    /// Returns the block, or `None`. A damaged file is removed, so it can be fetched again.
+    pub async fn get(&self, cid: &Cid) -> Result<Option<Vec<u8>>> {
+        if !self.has(cid) {
             return Ok(None);
         }
-        let data = tokio::fs::read(&path).await?;
-        if !cid.verify(&data) {
-            return Err(AlterNetError::HashMismatch {
-                expected: cid.to_hex(),
-                computed: Cid::from_data(&data).to_hex(),
+        match tokio::fs::read(self.path(cid)).await {
+            Ok(data) if cid.check(&data).is_ok() => Ok(Some(data)),
+            Ok(_) => {
+                tracing::warn!(%cid, "removing damaged block");
+                self.remove(cid).await?;
+                Ok(None)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.remove(cid).await?;
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Deletes a block and returns the number of bytes freed.
+    pub async fn remove(&self, cid: &Cid) -> Result<u64> {
+        let freed = {
+            let mut index = self.index();
+            let size = index.sizes.remove(cid).unwrap_or(0);
+            index.used -= size;
+            size
+        };
+        match tokio::fs::remove_file(self.path(cid)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(freed),
+        }
+    }
+}
+
+#[async_trait]
+impl BlockSource for BlockStore {
+    async fn block(&self, cid: &Cid) -> Result<Vec<u8>> {
+        self.get(cid)
+            .await?
+            .ok_or_else(|| AlterNetError::BlockNotFound(cid.to_string()))
+    }
+}
+
+/// Result of importing a file or directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Imported {
+    pub root: Cid,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Stores `path` (a directory, or a single file that becomes `index.html` or keeps
+/// its name) and returns the root of the resulting graph. With `key`, file
+/// data is encrypted; names and sizes are not.
+///
+/// Hidden files and symbolic links are skipped, so nothing outside the chosen
+/// directory and no `.git` or `.env` is published by accident.
+pub async fn import(
+    store: &BlockStore,
+    path: &Path,
+    key: Option<&crypto::SecretKey>,
+) -> Result<Imported> {
+    let meta = tokio::fs::metadata(path).await?;
+    let mut stats = Imported {
+        root: Cid([0; 32]),
+        files: 0,
+        bytes: 0,
+    };
+    if meta.is_dir() {
+        stats.root = import_dir(store, path, key, &mut stats, 0).await?.0;
+        if stats.files == 0 {
+            return Err(AlterNetError::InvalidInput(format!(
+                "{} contains no files to publish",
+                path.display()
+            )));
+        }
+    } else {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_safe_name(n))
+            .ok_or_else(|| AlterNetError::InvalidInput("unsupported file name".into()))?;
+        let is_html = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("html" | "htm")
+        );
+        let name = if is_html { "index.html" } else { name }.to_string();
+        let (cid, size) = import_file(store, path, key, &mut stats).await?;
+        let entry = DirEntry {
+            name,
+            cid,
+            size,
+            is_dir: false,
+        };
+        stats.root = store.put(encode(&Node::Directory(vec![entry]))?).await?;
+    }
+    Ok(stats)
+}
+
+fn import_dir<'a>(
+    store: &'a BlockStore,
+    dir: &'a Path,
+    key: Option<&'a crypto::SecretKey>,
+    stats: &'a mut Imported,
+    depth: usize,
+) -> BoxFuture<'a, Result<(Cid, u64)>> {
+    Box::pin(async move {
+        if depth >= MAX_DEPTH {
+            return Err(AlterNetError::InvalidInput(
+                "directories are nested too deeply".into(),
+            ));
+        }
+        let mut entries = Vec::new();
+        let mut reader = tokio::fs::read_dir(dir).await?;
+        while let Some(item) = reader.next_entry().await? {
+            let kind = item.file_type().await?;
+            let name = item.file_name();
+            let Some(name) = name.to_str().map(str::to_string) else {
+                return Err(AlterNetError::InvalidInput(format!(
+                    "{} is not valid Unicode",
+                    item.path().display()
+                )));
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if kind.is_symlink() {
+                tracing::warn!(path = %item.path().display(), "skipping symbolic link");
+                continue;
+            }
+            if !is_safe_name(&name) {
+                return Err(AlterNetError::InvalidInput(format!(
+                    "`{name}` cannot be used as a file name on every platform"
+                )));
+            }
+            let path = item.path();
+            let (cid, size) = if kind.is_dir() {
+                import_dir(store, &path, key, stats, depth + 1).await?
+            } else if kind.is_file() {
+                import_file(store, &path, key, stats).await?
+            } else {
+                continue;
+            };
+            entries.push(DirEntry {
+                name,
+                cid,
+                size,
+                is_dir: kind.is_dir(),
             });
         }
-        Ok(Some(data))
-    }
-
-    async fn has(&self, cid: &Cid) -> Result<bool> {
-        Ok(self.block_path(cid).exists())
-    }
-
-    async fn delete(&self, cid: &Cid) -> Result<()> {
-        let path = self.block_path(cid);
-        if path.exists() {
-            tokio::fs::remove_file(&path).await?;
+        if entries.len() > MAX_DIR_ENTRIES {
+            return Err(AlterNetError::InvalidInput(format!(
+                "{} has more than {MAX_DIR_ENTRIES} entries",
+                dir.display()
+            )));
         }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let size = entries.iter().map(|e| e.size).sum();
+        Ok((store.put(encode(&Node::Directory(entries))?).await?, size))
+    })
+}
+
+async fn import_file(
+    store: &BlockStore,
+    path: &Path,
+    key: Option<&crypto::SecretKey>,
+    stats: &mut Imported,
+) -> Result<(Cid, u64)> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut links = Vec::new();
+    let mut size = 0u64;
+    loop {
+        let mut chunk = Vec::with_capacity(CHUNK_SIZE);
+        (&mut file)
+            .take(CHUNK_SIZE as u64)
+            .read_to_end(&mut chunk)
+            .await?;
+        if chunk.is_empty() && !links.is_empty() {
+            break;
+        }
+        let last = chunk.len() < CHUNK_SIZE;
+        size += chunk.len() as u64;
+        let data = match key {
+            Some(key) => crypto::seal(key, &chunk)?,
+            None => chunk,
+        };
+        links.push(store.put(encode(&Node::Leaf(data))?).await?);
+        if last {
+            break;
+        }
+    }
+    // Group the parts level by level until a single node remains.
+    while links.len() > 1 {
+        let mut parents = Vec::with_capacity(links.len().div_ceil(MAX_LINKS));
+        for group in links.chunks(MAX_LINKS) {
+            let node = Node::File {
+                links: group.to_vec(),
+                size,
+            };
+            parents.push(store.put(encode(&node)?).await?);
+        }
+        links = parents;
+    }
+    stats.files += 1;
+    stats.bytes += size;
+    Ok((links[0], size))
+}
+
+/// Reads a whole file. `limit` bounds the memory a hostile site can make us use.
+pub async fn read_file(
+    source: &dyn BlockSource,
+    cid: &Cid,
+    key: Option<&crypto::SecretKey>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    stream_file(source, cid, key, limit, 0, &mut |chunk| {
+        out.extend_from_slice(chunk);
         Ok(())
-    }
-
-    async fn list_cids(&self) -> Result<Vec<Cid>> {
-        let mut cids = Vec::new();
-        if !self.root.exists() {
-            return Ok(cids);
-        }
-        let mut dir = tokio::fs::read_dir(&self.root).await?;
-        while let Some(subdir_entry) = dir.next_entry().await? {
-            if subdir_entry.file_type().await?.is_dir() {
-                let mut subdir = tokio::fs::read_dir(subdir_entry.path()).await?;
-                while let Some(file_entry) = subdir.next_entry().await? {
-                    let name = file_entry.file_name().to_string_lossy().to_string();
-                    if let Ok(cid) = Cid::from_hex(&name) {
-                        cids.push(cid);
-                    }
-                }
-            }
-        }
-        Ok(cids)
-    }
-
-    async fn total_size(&self) -> Result<u64> {
-        let mut total = 0u64;
-        if !self.root.exists() {
-            return Ok(total);
-        }
-        let mut dir = tokio::fs::read_dir(&self.root).await?;
-        while let Some(subdir_entry) = dir.next_entry().await? {
-            if subdir_entry.file_type().await?.is_dir() {
-                let mut subdir = tokio::fs::read_dir(subdir_entry.path()).await?;
-                while let Some(file_entry) = subdir.next_entry().await? {
-                    if let Ok(meta) = file_entry.metadata().await {
-                        total += meta.len();
-                    }
-                }
-            }
-        }
-        Ok(total)
-    }
+    })
+    .await?;
+    Ok(out)
 }
 
-// ═══════════════════════════════════════════════
-// CBOR Helpers
-// ═══════════════════════════════════════════════
+type Sink<'a> = &'a mut (dyn FnMut(&[u8]) -> Result<()> + Send);
 
-pub fn cbor_encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    ciborium::into_writer(value, &mut buf)
-        .map_err(|e| AlterNetError::CborEncode(e.to_string()))?;
-    Ok(buf)
-}
-
-pub fn cbor_decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
-    ciborium::from_reader(data)
-        .map_err(|e| AlterNetError::CborDecode(e.to_string()))
-}
-
-// ═══════════════════════════════════════════════
-// DAG Builder
-// ═══════════════════════════════════════════════
-
-/// Bir yoldan Merkle DAG oluştur, tüm blokları depola ve kök CID'i döndür.
-///
-/// Manifesto III: Her blok BLAKE3 ile hash'lenir — sahte içerik mümkün değildir.
-/// Dizin yapısı özyinelemeli olduğundan `BoxFuture` kullanılır.
-pub fn build_dag<'a>(store: &'a dyn BlockStore, path: &'a Path) -> BoxFuture<'a, Result<Cid>> {
-    build_dag_keyed(store, path, None)
-}
-
-/// `build_dag`'in opsiyonel içerik şifreleme anahtarlı sürümü (Faz 6 — F8).
-///
-/// `key` verilirse her **leaf** (dosya içeriği) bloğu AES-256-GCM ile şifrelenir;
-/// CID = BLAKE3(ciphertext). Dizin/Internal yapı düğümleri cleartext kalır — yani
-/// dosya adları ve boyutlar görünür, **içerik anahtarsız okunamaz** (Manifesto III).
-/// Bu bir kapatma bayrağı değildir; transport şifrelemesi her hâlükârda açıktır.
-pub fn build_dag_keyed<'a>(
-    store: &'a dyn BlockStore,
-    path: &'a Path,
-    key: Option<[u8; 32]>,
-) -> BoxFuture<'a, Result<Cid>> {
+/// Feeds the file data to `sink` in order and returns the number of bytes remaining of `limit`.
+fn stream_file<'a>(
+    source: &'a dyn BlockSource,
+    cid: &'a Cid,
+    key: Option<&'a crypto::SecretKey>,
+    limit: u64,
+    depth: usize,
+    sink: Sink<'a>,
+) -> BoxFuture<'a, Result<u64>> {
     Box::pin(async move {
-        if path.is_dir() {
-            build_dir_dag(store, path, key).await
-        } else {
-            build_file_dag(store, path, key).await
+        // Three levels of 4096 links already hold far more than any site may.
+        if depth > 3 {
+            return Err(AlterNetError::DagCorrupted(
+                "file is nested too deeply".into(),
+            ));
+        }
+        match Node::decode(&source.block(cid).await?)? {
+            Node::Leaf(data) => {
+                let plain = match key {
+                    Some(key) => crypto::open(key, &data)?,
+                    None => data,
+                };
+                let left = limit
+                    .checked_sub(plain.len() as u64)
+                    .ok_or_else(|| AlterNetError::InvalidInput("file is too large".into()))?;
+                sink(&plain)?;
+                Ok(left)
+            }
+            Node::File { links, .. } => {
+                let mut left = limit;
+                for link in &links {
+                    left = stream_file(source, link, key, left, depth + 1, sink).await?;
+                }
+                Ok(left)
+            }
+            Node::Directory(_) => Err(AlterNetError::DagCorrupted(
+                "directory inside a file".into(),
+            )),
         }
     })
 }
 
-/// Leaf verisini (opsiyonel) şifreleyip CBOR Leaf düğümü olarak depola.
-async fn put_leaf(store: &dyn BlockStore, data: Vec<u8>, key: Option<[u8; 32]>) -> Result<Cid> {
-    let stored = match key {
-        Some(k) => crate::crypto::encrypt_content(&k, &data)
-            .map_err(|e| AlterNetError::Crypto(e.to_string()))?,
-        None => data,
+/// What a path inside a site points to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Located {
+    File { cid: Cid, size: u64, name: String },
+    Directory { entries: Vec<DirEntry> },
+}
+
+/// Follows `path` (percent-decoded, `/`-separated) from the site root.
+/// A directory containing `index.html` resolves to that file.
+pub async fn locate(source: &dyn BlockSource, root: &Cid, path: &str) -> Result<Located> {
+    let missing = || AlterNetError::NotFound(format!("/{}", path.trim_start_matches('/')));
+    let mut cid = *root;
+    let mut depth = 0;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        depth += 1;
+        if depth > MAX_DEPTH {
+            return Err(missing());
+        }
+        let Node::Directory(entries) = Node::decode(&source.block(&cid).await?)? else {
+            return Err(missing());
+        };
+        let entry = entries
+            .into_iter()
+            .find(|e| e.name == part)
+            .ok_or_else(missing)?;
+        if !entry.is_dir {
+            // Only valid as the last component.
+            let mut rest = path.split('/').filter(|p| !p.is_empty()).skip(depth);
+            if rest.next().is_some() {
+                return Err(missing());
+            }
+            return Ok(Located::File {
+                cid: entry.cid,
+                size: entry.size,
+                name: entry.name,
+            });
+        }
+        cid = entry.cid;
+    }
+    let Node::Directory(entries) = Node::decode(&source.block(&cid).await?)? else {
+        return Err(AlterNetError::DagCorrupted(
+            "site root is not a directory".into(),
+        ));
     };
-    let node = DagNode::Leaf { data: stored };
-    let encoded = cbor_encode(&node)?;
-    store.put(&encoded).await
-}
-
-async fn build_file_dag(store: &dyn BlockStore, path: &Path, key: Option<[u8; 32]>) -> Result<Cid> {
-    let data = tokio::fs::read(path).await?;
-
-    if data.len() <= CHUNK_SIZE {
-        put_leaf(store, data, key).await
-    } else {
-        let mut links = Vec::new();
-        let total_size = data.len() as u64;
-        for chunk in data.chunks(CHUNK_SIZE) {
-            let cid = put_leaf(store, chunk.to_vec(), key).await?;
-            links.push(cid);
-        }
-        let node = DagNode::Internal { links, total_size };
-        let encoded = cbor_encode(&node)?;
-        store.put(&encoded).await
+    match entries.iter().find(|e| e.name == "index.html" && !e.is_dir) {
+        Some(index) => Ok(Located::File {
+            cid: index.cid,
+            size: index.size,
+            name: index.name.clone(),
+        }),
+        None => Ok(Located::Directory { entries }),
     }
 }
 
-async fn build_dir_dag(store: &dyn BlockStore, path: &Path, key: Option<[u8; 32]>) -> Result<Cid> {
-    let mut entries = Vec::new();
-    let mut read_dir = tokio::fs::read_dir(path).await?;
-
-    while let Some(entry) = read_dir.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let entry_path = entry.path();
-        let is_dir = entry.file_type().await?.is_dir();
-
-        let cid = build_dag_keyed(store, &entry_path, key).await?;
-        let size = dag_size(store, &cid).await?;
-        entries.push(DirEntry { name, cid, size, is_dir });
+/// Writes the site to `dest`, which must not exist yet or be an empty directory.
+pub async fn export(
+    source: &dyn BlockSource,
+    root: &Cid,
+    dest: &Path,
+    key: Option<&crypto::SecretKey>,
+) -> Result<()> {
+    if let Ok(mut existing) = tokio::fs::read_dir(dest).await
+        && existing.next_entry().await?.is_some()
+    {
+        return Err(AlterNetError::InvalidInput(format!(
+            "{} is not empty",
+            dest.display()
+        )));
     }
-
-    // Deterministik sıralama — aynı içerik her zaman aynı CID
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let node = DagNode::Directory { entries };
-    let encoded = cbor_encode(&node)?;
-    store.put(&encoded).await
+    export_dir(source, root, dest, key, 0).await
 }
 
-async fn dag_size(store: &dyn BlockStore, cid: &Cid) -> Result<u64> {
-    let data = store
-        .get(cid)
-        .await?
-        .ok_or_else(|| AlterNetError::BlockNotFound { cid: cid.to_hex() })?;
-    let node: DagNode = cbor_decode(&data)?;
-    match node {
-        DagNode::Leaf { data } => Ok(data.len() as u64),
-        DagNode::Internal { total_size, .. } => Ok(total_size),
-        DagNode::Directory { entries } => Ok(entries.iter().map(|e| e.size).sum()),
-    }
-}
-
-// ═══════════════════════════════════════════════
-// DAG Extractor
-// ═══════════════════════════════════════════════
-
-/// Merkle DAG'ı dosya sistemine çıkar.
-///
-/// Manifesto III: Her bloğun hash'i çıkarma sırasında doğrulanır.
-/// Dizin yapısı özyinelemeli olduğundan `BoxFuture` kullanılır.
-pub fn extract_dag<'a>(
-    store: &'a dyn BlockStore,
-    root_cid: &'a Cid,
+fn export_dir<'a>(
+    source: &'a dyn BlockSource,
+    cid: &'a Cid,
     dest: &'a Path,
-) -> BoxFuture<'a, Result<()>> {
-    extract_dag_keyed(store, root_cid, dest, None)
-}
-
-/// Leaf verisini (opsiyonel) çöz.
-fn decode_leaf(data: Vec<u8>, key: Option<[u8; 32]>) -> Result<Vec<u8>> {
-    match key {
-        Some(k) => crate::crypto::decrypt_content(&k, &data)
-            .map_err(|e| AlterNetError::Crypto(e.to_string())),
-        None => Ok(data),
-    }
-}
-
-/// `extract_dag`'in opsiyonel içerik şifre-çözme anahtarlı sürümü (Faz 6 — F8).
-///
-/// `key` verilirse leaf blokları AES-256-GCM ile çözülür. Yanlış anahtar → hata
-/// (Manifesto III: içerik anahtarsız okunamaz).
-pub fn extract_dag_keyed<'a>(
-    store: &'a dyn BlockStore,
-    root_cid: &'a Cid,
-    dest: &'a Path,
-    key: Option<[u8; 32]>,
+    key: Option<&'a crypto::SecretKey>,
+    depth: usize,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let data = store
-            .get(root_cid)
-            .await?
-            .ok_or_else(|| AlterNetError::BlockNotFound { cid: root_cid.to_hex() })?;
-
-        let node: DagNode = cbor_decode(&data)?;
-
-        match node {
-            DagNode::Leaf { data } => {
-                let plain = decode_leaf(data, key)?;
-                if let Some(parent) = dest.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(dest, &plain).await?;
-            }
-            DagNode::Internal { links, .. } => {
-                let mut full_data = Vec::new();
-                for chunk_cid in &links {
-                    let chunk_data = store
-                        .get(chunk_cid)
-                        .await?
-                        .ok_or_else(|| AlterNetError::BlockNotFound { cid: chunk_cid.to_hex() })?;
-                    let chunk_node: DagNode = cbor_decode(&chunk_data)?;
-                    if let DagNode::Leaf { data } = chunk_node {
-                        full_data.extend_from_slice(&decode_leaf(data, key)?);
-                    } else {
-                        return Err(AlterNetError::DagCorrupted(
-                            "Internal düğüm çocuğu Leaf değil".into(),
-                        ));
-                    }
-                }
-                if let Some(parent) = dest.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(dest, &full_data).await?;
-            }
-            DagNode::Directory { entries } => {
-                tokio::fs::create_dir_all(dest).await?;
-                for entry in entries {
-                    let entry_dest = dest.join(&entry.name);
-                    extract_dag_keyed(store, &entry.cid, &entry_dest, key).await?;
-                }
+        if depth >= MAX_DEPTH {
+            return Err(AlterNetError::DagCorrupted(
+                "directories are nested too deeply".into(),
+            ));
+        }
+        // `Node::decode` has already refused names that could leave `dest`.
+        let Node::Directory(entries) = Node::decode(&source.block(cid).await?)? else {
+            return Err(AlterNetError::DagCorrupted("expected a directory".into()));
+        };
+        tokio::fs::create_dir_all(dest).await?;
+        for entry in entries {
+            let target = dest.join(&entry.name);
+            if entry.is_dir {
+                export_dir(source, &entry.cid, &target, key, depth + 1).await?;
+            } else {
+                // `create_new` never follows or overwrites something already there.
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                stream_file(source, &entry.cid, key, u64::MAX, 0, &mut |chunk| {
+                    use std::io::Write;
+                    Ok(file.write_all(chunk)?)
+                })
+                .await?;
             }
         }
-
         Ok(())
     })
 }
 
-/// DAG'daki tüm CID'leri topla (BFS — DHT provider duyurusu için).
-pub async fn collect_all_cids(store: &dyn BlockStore, root_cid: &Cid) -> Result<Vec<Cid>> {
-    let mut result = Vec::new();
-    let mut queue = vec![root_cid.clone()];
-
+/// Collects every block reachable from `root`, including the root itself.
+pub async fn walk(source: &dyn BlockSource, root: &Cid) -> Result<Vec<Cid>> {
+    let mut seen = HashSet::from([*root]);
+    let mut queue = vec![*root];
+    let mut out = Vec::new();
     while let Some(cid) = queue.pop() {
-        result.push(cid.clone());
-        if let Some(data) = store.get(&cid).await? {
-            let node: DagNode = cbor_decode(&data)?;
-            match node {
-                DagNode::Leaf { .. } => {}
-                DagNode::Internal { links, .. } => queue.extend(links),
-                DagNode::Directory { entries } => {
-                    queue.extend(entries.into_iter().map(|e| e.cid));
-                }
+        out.push(cid);
+        for child in Node::decode(&source.block(&cid).await?)?.children() {
+            if seen.insert(child) {
+                queue.push(child);
             }
         }
+        if seen.len() > MAX_SITE_BLOCKS {
+            return Err(AlterNetError::DagCorrupted(
+                "site has too many blocks".into(),
+            ));
+        }
     }
-
-    Ok(result)
+    Ok(out)
 }
 
-// ═══════════════════════════════════════════════
-// Tests
-// ═══════════════════════════════════════════════
+/// Media type by file extension.
+pub fn media_type(name: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+    match extension.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "xml" => "application/xml",
+        "csv" => "text/csv; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    async fn make_store() -> (FsBlockStore, tempfile::TempDir) {
+    fn store(dir: &Path, quota: u64) -> BlockStore {
+        BlockStore::open(dir.join("blocks"), quota).unwrap()
+    }
+
+    #[tokio::test]
+    async fn store_counts_reopens_and_heals() {
         let dir = tempdir().unwrap();
-        let store = FsBlockStore::new(dir.path().join("blocks"), 0).await.unwrap();
-        (store, dir)
+        let s = store(dir.path(), 1 << 20);
+        let cid = s.put(b"hello".to_vec()).await.unwrap();
+        s.put(b"hello".to_vec()).await.unwrap();
+        assert_eq!(s.used(), 5);
+        let s = store(dir.path(), 1 << 20);
+        assert_eq!(s.used(), 5);
+        assert_eq!(s.get(&cid).await.unwrap().unwrap(), b"hello");
+        std::fs::write(s.path(&cid), b"hacked").unwrap();
+        assert!(s.get(&cid).await.unwrap().is_none());
+        assert_eq!(s.used(), 0);
     }
 
     #[tokio::test]
-    async fn put_get_verify() {
-        let (store, _tmp) = make_store().await;
-        let data = b"Manifesto VII: kod yalan soylemez";
-        let cid = store.put(data).await.unwrap();
-        let retrieved = store.get(&cid).await.unwrap().unwrap();
-        assert_eq!(data.to_vec(), retrieved);
+    async fn quota_is_enforced() {
+        let dir = tempdir().unwrap();
+        let s = store(dir.path(), 8);
+        s.put(vec![1; 6]).await.unwrap();
+        assert!(matches!(
+            s.put(vec![2; 6]).await,
+            Err(AlterNetError::QuotaExceeded { .. })
+        ));
+        s.put(vec![3; 2]).await.unwrap();
+    }
+
+    async fn sample_site(dir: &Path) -> PathBuf {
+        let site = dir.join("site");
+        std::fs::create_dir_all(site.join("img")).unwrap();
+        std::fs::write(site.join("index.html"), "<h1>hi</h1>").unwrap();
+        std::fs::write(site.join("empty.txt"), "").unwrap();
+        let big: Vec<u8> = (0..CHUNK_SIZE * 2 + 17).map(|i| (i % 251) as u8).collect();
+        std::fs::write(site.join("img/big.bin"), big).unwrap();
+        std::fs::write(site.join(".env"), "SECRET").unwrap();
+        site
     }
 
     #[tokio::test]
-    async fn has_and_delete() {
-        let (store, _tmp) = make_store().await;
-        let data = b"test block";
-        let cid = store.put(data).await.unwrap();
-        assert!(store.has(&cid).await.unwrap());
-        store.delete(&cid).await.unwrap();
-        assert!(!store.has(&cid).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn build_and_extract_small_file() {
-        let (store, tmp) = make_store().await;
-        let src = tmp.path().join("index.html");
-        tokio::fs::write(&src, b"<h1>Hello AlterNet</h1>").await.unwrap();
-
-        let root_cid = build_dag(&store, &src).await.unwrap();
-
-        let out = tmp.path().join("out.html");
-        extract_dag(&store, &root_cid, &out).await.unwrap();
-
-        let content = tokio::fs::read(&out).await.unwrap();
-        assert_eq!(content, b"<h1>Hello AlterNet</h1>");
-    }
-
-    #[tokio::test]
-    async fn build_and_extract_directory() {
-        let (store, tmp) = make_store().await;
-        let src_dir = tmp.path().join("site");
-        tokio::fs::create_dir_all(&src_dir).await.unwrap();
-        tokio::fs::write(src_dir.join("index.html"), b"<h1>AlterNet</h1>").await.unwrap();
-        tokio::fs::write(src_dir.join("style.css"), b"body{margin:0}").await.unwrap();
-
-        let root_cid = build_dag(&store, &src_dir).await.unwrap();
-
-        let out_dir = tmp.path().join("out");
-        extract_dag(&store, &root_cid, &out_dir).await.unwrap();
-
-        let html = tokio::fs::read(out_dir.join("index.html")).await.unwrap();
-        let css = tokio::fs::read(out_dir.join("style.css")).await.unwrap();
-        assert_eq!(html, b"<h1>AlterNet</h1>");
-        assert_eq!(css, b"body{margin:0}");
-    }
-
-    #[tokio::test]
-    async fn deterministic_cid() {
-        let (store1, tmp) = make_store().await;
-        let (store2, _tmp2) = make_store().await;
-
-        let path = tmp.path().join("file.txt");
-        tokio::fs::write(&path, b"hello alternet").await.unwrap();
-
-        let cid1 = build_dag(&store1, &path).await.unwrap();
-        let cid2 = build_dag(&store2, &path).await.unwrap();
-        assert_eq!(cid1, cid2, "Aynı içerik her zaman aynı CID");
-    }
-
-    #[tokio::test]
-    async fn collect_cids_non_empty() {
-        let (store, tmp) = make_store().await;
-        let src_dir = tmp.path().join("site");
-        tokio::fs::create_dir_all(&src_dir).await.unwrap();
-        tokio::fs::write(src_dir.join("index.html"), b"hello").await.unwrap();
-        let root_cid = build_dag(&store, &src_dir).await.unwrap();
-        let cids = collect_all_cids(&store, &root_cid).await.unwrap();
-        assert!(!cids.is_empty());
-        assert!(cids.contains(&root_cid));
-    }
-
-    #[tokio::test]
-    async fn large_file_multi_chunk() {
-        // 256KB'dan büyük dosya → Internal node + birden fazla Leaf oluşmalı
-        let (store, tmp) = make_store().await;
-        let big: Vec<u8> = (0u32..).map(|i| (i % 251) as u8).take(CHUNK_SIZE * 3 + 1).collect();
-        let path = tmp.path().join("big.bin");
-        tokio::fs::write(&path, &big).await.unwrap();
-
-        let root_cid = build_dag(&store, &path).await.unwrap();
-
-        // En az 4 blok (3 chunk leaf + 1 internal) olmalı
-        let cids = collect_all_cids(&store, &root_cid).await.unwrap();
-        assert!(cids.len() >= 4, "büyük dosya birden fazla blok üretmeli");
-
-        // Round-trip doğrulama
-        let out = tmp.path().join("big_out.bin");
-        extract_dag(&store, &root_cid, &out).await.unwrap();
-        let result = tokio::fs::read(&out).await.unwrap();
-        assert_eq!(result, big, "büyük dosya byte-perfect round-trip");
-    }
-
-    #[tokio::test]
-    async fn corrupt_block_rejected() {
-        // Depodaki bloğu bozuk veriyle değiştir → CID::verify false dönmeli
-        let (store, tmp) = make_store().await;
-        let data = b"gercek veri";
-        let cid = store.put(data).await.unwrap();
-
-        // Depodan aldığımızda doğru
-        let retrieved = store.get(&cid).await.unwrap().unwrap();
-        assert!(cid.verify(&retrieved));
-
-        // Bozuk veri CID'i doğrulamamalı
-        let corrupt = b"bozulmus veri";
-        assert!(!cid.verify(corrupt), "bozuk veri CID doğrulamasını geçemez");
-
-        // Farklı CID — doğru veriyle eşleşmemeli
-        let other_cid = Cid::from_data(b"farkli veri");
-        assert!(!other_cid.verify(data), "yanlış CID doğrulanamaz");
-
-        let _ = tmp; // TempDir canlı tut
-    }
-
-    #[tokio::test]
-    async fn encrypted_content_round_trip() {
-        let (store, tmp) = make_store().await;
-        let key = crate::crypto::derive_content_key("gizli-site-parolasi");
-
-        let src = tmp.path().join("secret.html");
-        let body = b"<h1>Manifesto III: icerik anahtarsiz okunamaz</h1>";
-        tokio::fs::write(&src, body).await.unwrap();
-
-        // Şifreli DAG kur
-        let root = build_dag_keyed(&store, &src, Some(key)).await.unwrap();
-
-        // Doğru anahtarla çöz → byte-perfect
-        let out = tmp.path().join("out.html");
-        extract_dag_keyed(&store, &root, &out, Some(key)).await.unwrap();
-        assert_eq!(tokio::fs::read(&out).await.unwrap(), body);
-
-        // Yanlış anahtarla çöz → hata
-        let wrong = crate::crypto::derive_content_key("yanlis");
-        let out2 = tmp.path().join("out2.html");
-        assert!(
-            extract_dag_keyed(&store, &root, &out2, Some(wrong)).await.is_err(),
-            "yanlış anahtar içeriği çözememeli"
-        );
-
-        // Anahtarsız çöz → leaf cleartext değil (decode başarısız ya da bozuk)
-        let out3 = tmp.path().join("out3.html");
-        let plain_attempt = extract_dag_keyed(&store, &root, &out3, None).await;
-        // Şifreli baytlar düz okunursa orijinalle eşleşmemeli
-        if plain_attempt.is_ok() {
-            assert_ne!(tokio::fs::read(&out3).await.unwrap(), body);
+    async fn import_export_round_trip_plain_and_encrypted() {
+        let dir = tempdir().unwrap();
+        let site = sample_site(dir.path()).await;
+        for (i, key) in [None, Some(crypto::SecretKey::new([7; 32]))]
+            .iter()
+            .enumerate()
+        {
+            let s = store(&dir.path().join(format!("s{i}")), 1 << 30);
+            let imported = import(&s, &site, key.as_ref()).await.unwrap();
+            assert_eq!(imported.files, 3);
+            let out = dir.path().join(format!("out{i}"));
+            export(&s, &imported.root, &out, key.as_ref())
+                .await
+                .unwrap();
+            for file in ["index.html", "empty.txt", "img/big.bin"] {
+                assert_eq!(
+                    std::fs::read(out.join(file)).unwrap(),
+                    std::fs::read(site.join(file)).unwrap()
+                );
+            }
+            assert!(!out.join(".env").exists(), "hidden files are not published");
+            assert!(
+                export(&s, &imported.root, &out, key.as_ref())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                walk(&s, &imported.root).await.unwrap().len(),
+                s.cids().len()
+            );
         }
     }
 
     #[tokio::test]
-    async fn empty_file_and_empty_dir() {
-        let (store, tmp) = make_store().await;
+    async fn identical_content_has_identical_root() {
+        let dir = tempdir().unwrap();
+        let site = sample_site(dir.path()).await;
+        let a = import(&store(&dir.path().join("a"), 1 << 30), &site, None)
+            .await
+            .unwrap();
+        let b = import(&store(&dir.path().join("b"), 1 << 30), &site, None)
+            .await
+            .unwrap();
+        assert_eq!(a, b);
+    }
 
-        // Boş dosya
-        let empty_file = tmp.path().join("empty.txt");
-        tokio::fs::write(&empty_file, b"").await.unwrap();
-        let cid = build_dag(&store, &empty_file).await.unwrap();
-        let out = tmp.path().join("empty_out.txt");
-        extract_dag(&store, &cid, &out).await.unwrap();
-        let content = tokio::fs::read(&out).await.unwrap();
-        assert_eq!(content, b"", "boş dosya round-trip");
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_are_not_followed() {
+        let dir = tempdir().unwrap();
+        let site = sample_site(dir.path()).await;
+        std::fs::write(dir.path().join("private"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("private"), site.join("link")).unwrap();
+        let s = store(dir.path(), 1 << 30);
+        let imported = import(&s, &site, None).await.unwrap();
+        assert!(locate(&s, &imported.root, "link").await.is_err());
+    }
 
-        // Boş dizin
-        let empty_dir = tmp.path().join("emptydir");
-        tokio::fs::create_dir_all(&empty_dir).await.unwrap();
-        let cid2 = build_dag(&store, &empty_dir).await.unwrap();
-        let out_dir = tmp.path().join("emptydir_out");
-        extract_dag(&store, &cid2, &out_dir).await.unwrap();
-        assert!(out_dir.is_dir(), "boş dizin çıkarılmalı");
+    #[tokio::test]
+    async fn locate_follows_paths_and_index() {
+        let dir = tempdir().unwrap();
+        let s = store(dir.path(), 1 << 30);
+        let site = sample_site(dir.path()).await;
+        let root = import(&s, &site, None).await.unwrap().root;
+        let Located::File { name, cid, .. } = locate(&s, &root, "/").await.unwrap() else {
+            panic!("expected index.html");
+        };
+        assert_eq!(name, "index.html");
+        assert_eq!(
+            read_file(&s, &cid, None, 1000).await.unwrap(),
+            b"<h1>hi</h1>"
+        );
+        assert!(read_file(&s, &cid, None, 3).await.is_err());
+        assert!(matches!(
+            locate(&s, &root, "img/").await.unwrap(),
+            Located::Directory { entries } if entries.len() == 1
+        ));
+        for bad in ["missing", "../x", "index.html/x", "img/../index.html"] {
+            assert!(locate(&s, &root, bad).await.is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_key_does_not_decrypt() {
+        let dir = tempdir().unwrap();
+        let s = store(dir.path(), 1 << 30);
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "secret").unwrap();
+        let key = crypto::SecretKey::new([1; 32]);
+        let root = import(&s, &file, Some(&key)).await.unwrap().root;
+        let Located::Directory { entries } = locate(&s, &root, "").await.unwrap() else {
+            panic!()
+        };
+        let cid = entries[0].cid;
+        assert_eq!(
+            read_file(&s, &cid, Some(&key), 100).await.unwrap(),
+            b"secret"
+        );
+        let wrong = crypto::SecretKey::new([2; 32]);
+        assert!(read_file(&s, &cid, Some(&wrong), 100).await.is_err());
     }
 }

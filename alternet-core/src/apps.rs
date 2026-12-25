@@ -1,428 +1,668 @@
-//! # AlterNet AlterApps — WASM Sandbox & Capability Modeli (L7)
+//! Apps: WebAssembly programs published as part of a site.
 //!
-//! AlterNet üzerinden dağıtılan etkileşimli uygulamalar WASM sandbox içinde çalışır.
-//! Capability-based izin modeli: uygulama yalnızca kullanıcının **açıkça** verdiği
-//! yeteneklere erişebilir.
-//!
-//! **Manifesto IV:** Güven dayatılmaz — varsayılan "her şeyi reddet"; kullanıcı izin verir.
-//! **Manifesto VII:** İmzasız uygulama çalıştırılamaz; her modül Ed25519 ile imzalıdır.
-//! **Manifesto V:** Sandbox, uygulamanın ana sisteme metadata sızdırmasını engeller.
-//!
-//! ## Güvenlik mekanizmaları
-//! - **Capability gating:** Host fonksiyonları (saat, ağ, depolama) yalnızca ilgili
-//!   capability verilmişse linker'a eklenir. İzinsiz import → instantiation başarısız.
-//! - **Fuel limiti:** Her çalıştırma yakıt sınırlıdır → sonsuz döngü trap ile durur.
-//! - **İmza doğrulama:** `AppManifest` yazarın anahtarıyla imzalıdır; çalıştırmadan önce
-//!   doğrulanır (Manifesto VII).
-//!
-//! AlterChat `plugin.rs` capability deseninden uyarlanmıştır.
-//!
-//! ## Tehdit Modeli
-//! - **Korunan:** Yetkisiz kaynak erişimi (capability gating + WASM bellek izolasyonu)
-//! - **Korunan:** Kaynak tüketimi/DoS (fuel limiti)
-//! - **Korunan:** Sahte uygulama (Ed25519 imza)
-//! - **Sınır:** Yan-kanal saldırıları (zamanlama) sandbox kapsamı dışında
+//! A site is an app if it contains `app.json` and `app.wasm`. The program runs
+//! in an interpreter with a fuel budget and a memory limit. It has no access
+//! to files, sockets or the environment; everything it can do is one of the
+//! host functions below, and those that touch the outside need a capability
+//! that the app requested *and* the user granted. The interface is documented
+//! in `docs/APPS.md`.
 
-use crate::error::{AlterNetError, Result};
-use crate::governance::{decode_public_key, sign_bytes, verify_bytes};
-use libp2p::identity::Keypair;
 use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine, Linker, Module, Store, Trap};
+use std::collections::BTreeMap;
 
-/// Host functions gated as experimental in v0.1.0.
-/// See TODO comments for planned v0.2.0 implementations.
-const WASM_HOST_FUNCTIONS_VERSION: &str = "0.1.0-experimental";
+pub const MANIFEST_FILE: &str = "app.json";
+pub const WASM_FILE: &str = "app.wasm";
+const HOST_MODULE: &str = "alternet";
+const MEMORY_EXPORT: &str = "memory";
+const WASM_PAGE_SIZE: usize = 64 * 1024;
 
-// ═══════════════════════════════════════════════
-// Capability Modeli
-// ═══════════════════════════════════════════════
-
-/// Bir uygulamanın talep edebileceği yetenekler.
-///
-/// Manifesto IV: Varsayılan hiçbir yetenek verilmez; kullanıcı bilinçli olarak verir.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Capability {
-    /// Sistem saatine erişim (`alternet.now`).
+    /// Read the current time.
     Clock,
-    /// İçerik okuma (`alternet.content_read`).
-    ContentRead,
-    /// Yerel depolama yazma (`alternet.storage_write`).
-    StorageWrite,
-    /// Ağ erişimi (`alternet.net_request`).
-    NetworkAccess,
+    /// Keep data on this device between runs.
+    Storage,
+    /// Read pages of other `alter://` sites.
+    Network,
 }
 
-/// Uygulamayı çalıştıran kullanıcının verdiği izin politikası.
-///
-/// Varsayılan: **deny-all** (`Default` boş set). Manifesto IV.
-#[derive(Debug, Clone, Default)]
-pub struct AppPolicy {
-    granted: Vec<Capability>,
-}
+impl std::str::FromStr for Capability {
+    type Err = AppError;
 
-impl AppPolicy {
-    /// Hiçbir yetenek vermeyen politika (güvenli varsayılan).
-    pub fn deny_all() -> Self {
-        Self::default()
-    }
-
-    /// Belirtilen yetenekleri veren politika.
-    pub fn with(capabilities: Vec<Capability>) -> Self {
-        Self { granted: capabilities }
-    }
-
-    /// Bir yetenek verilmiş mi?
-    pub fn allows(&self, cap: Capability) -> bool {
-        self.granted.contains(&cap)
-    }
-
-    /// Bir yetenek ekle (kullanıcı onayı).
-    pub fn grant(&mut self, cap: Capability) {
-        if !self.granted.contains(&cap) {
-            self.granted.push(cap);
+    fn from_str(s: &str) -> Result<Self, AppError> {
+        match s {
+            "clock" => Ok(Self::Clock),
+            "storage" => Ok(Self::Storage),
+            "network" => Ok(Self::Network),
+            other => Err(AppError::InvalidManifest(format!(
+                "unknown capability `{other}`"
+            ))),
         }
     }
 }
 
-// ═══════════════════════════════════════════════
-// İmzalı Uygulama Manifesti
-// ═══════════════════════════════════════════════
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Clock => "clock",
+            Self::Storage => "storage",
+            Self::Network => "network",
+        })
+    }
+}
 
-/// WASM uygulamasının imzalı manifesti.
-///
-/// Manifesto VII: İmza zorunludur — `verify_app` geçmeyen uygulama çalıştırılmaz.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Contents of `app.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppManifest {
-    /// Uygulama kimliği.
-    pub id: String,
-    /// İnsan okunabilir ad.
     pub name: String,
-    /// Sürüm.
+    #[serde(default)]
     pub version: String,
-    /// Yazarın public key'i (protobuf encoded).
-    pub author: Vec<u8>,
-    /// Çalıştırılacak dışa aktarılan fonksiyon adı.
+    #[serde(default)]
+    pub description: String,
+    /// Exported function that is called: `() -> i32`.
+    #[serde(default = "default_entrypoint")]
     pub entrypoint: String,
-    /// Talep edilen yetenekler.
+    #[serde(default)]
     pub capabilities: Vec<Capability>,
-    /// WASM modülünün BLAKE3 hash'i (bütünlük bağı).
-    pub wasm_cid: crate::types::Cid,
-    /// Ed25519 imza.
-    pub signature: Vec<u8>,
 }
 
-fn app_signing_bytes(m: &AppManifest) -> Vec<u8> {
-    let mut c = m.clone();
-    c.signature.clear();
-    let mut buf = Vec::new();
-    ciborium::into_writer(&c, &mut buf).unwrap_or_default();
-    buf
+fn default_entrypoint() -> String {
+    "run".into()
 }
 
-/// İmzalı uygulama manifesti oluştur (WASM hash'i dahil).
-pub fn create_app_manifest(
-    keypair: &Keypair,
-    id: String,
-    name: String,
-    version: String,
-    entrypoint: String,
-    capabilities: Vec<Capability>,
-    wasm_bytes: &[u8],
-) -> Result<AppManifest> {
-    let mut m = AppManifest {
-        id,
-        name,
-        version,
-        author: keypair.public().encode_protobuf(),
-        entrypoint,
-        capabilities,
-        wasm_cid: crate::types::Cid::from_data(wasm_bytes),
-        signature: Vec::new(),
-    };
-    m.signature = sign_bytes(keypair, &app_signing_bytes(&m)).map_err(AlterNetError::Crypto)?;
-    Ok(m)
-}
-
-/// Manifest imzasını ve WASM bütünlüğünü doğrula.
-///
-/// Manifesto VII: İmza geçersizse veya WASM hash'i uyuşmazsa reddedilir.
-pub fn verify_app(manifest: &AppManifest, wasm_bytes: &[u8]) -> Result<()> {
-    let pk = decode_public_key(&manifest.author).map_err(AlterNetError::Crypto)?;
-    if !verify_bytes(&pk, &app_signing_bytes(manifest), &manifest.signature) {
-        return Err(AlterNetError::SignatureInvalid);
-    }
-    // WASM içeriği manifest'teki hash ile eşleşmeli (Manifesto III: bütünlük)
-    if !manifest.wasm_cid.verify(wasm_bytes) {
-        return Err(AlterNetError::ManifestInvalid(
-            "WASM hash manifest ile uyuşmuyor".into(),
-        ));
-    }
-    Ok(())
-}
-
-// ═══════════════════════════════════════════════
-// WASM Host
-// ═══════════════════════════════════════════════
-
-/// WASM uygulama çalıştırma ortamı.
-pub struct AppHost {
-    engine: Engine,
-}
-
-/// Çalıştırma sırasında WASM'a verilen durum.
-struct HostState {
-    /// Uygulamanın `host_log` çağrılarıyla biriktirdiği çıktı.
-    log: Vec<String>,
-}
-
-impl AppHost {
-    /// Yeni host. Fuel tüketimi açık (sonsuz döngü koruması).
-    pub fn new() -> Result<Self> {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config)
-            .map_err(|e| AlterNetError::Network(format!("WASM engine: {e}")))?;
-        Ok(Self { engine })
-    }
-
-    /// İmzalı bir uygulamayı verilen politika ve fuel limitiyle çalıştır.
-    ///
-    /// Akış:
-    /// 1. `verify_app` — imza + WASM bütünlüğü (Manifesto VII).
-    /// 2. Linker'a yalnızca **verilen** capability'lerin host fonksiyonları eklenir.
-    /// 3. Fuel limiti ile çalıştır; `entrypoint(i32) -> i32` çağrılır.
-    ///
-    /// İzinsiz bir host fonksiyonu import eden modül **instantiation'da başarısız olur**
-    /// (capability enforcement). Fuel biterse trap ile durur.
-    pub fn run_app(
-        &self,
-        manifest: &AppManifest,
-        wasm_bytes: &[u8],
-        policy: &AppPolicy,
-        input: i32,
-        fuel: u64,
-    ) -> Result<AppRunResult> {
-        verify_app(manifest, wasm_bytes)?;
-
-        let module = Module::new(&self.engine, wasm_bytes)
-            .map_err(|e| AlterNetError::ManifestInvalid(format!("WASM derleme: {e}")))?;
-
-        let mut store = Store::new(&self.engine, HostState { log: Vec::new() });
-        store
-            .set_fuel(fuel)
-            .map_err(|e| AlterNetError::Network(format!("fuel: {e}")))?;
-
-        let mut linker: Linker<HostState> = Linker::new(&self.engine);
-
-        // Her zaman güvenli: host_log (yan etkisiz, yalnızca string biriktirir).
-        linker
-            .func_wrap("alternet", "log", |mut caller: wasmtime::Caller<'_, HostState>, ptr: i32, len: i32| {
-                // Basit demo: bellekten string oku (capability gerektirmez, yalnızca kayıt).
-                // Önce sahiplenilmiş string çıkar (immutable borrow), sonra data_mut'a yaz.
-                let extracted: Option<String> = match caller.get_export("memory") {
-                    Some(wasmtime::Extern::Memory(mem)) => {
-                        let data = mem.data(&caller);
-                        let (start, end) = (ptr as usize, (ptr + len) as usize);
-                        if end <= data.len() {
-                            std::str::from_utf8(&data[start..end]).ok().map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(s) = extracted {
-                    caller.data_mut().log.push(s);
-                }
-            })
-            .ok();
-
-        // Capability-gated host fonksiyonları — yalnızca izin verilmişse eklenir.
-        if policy.allows(Capability::Clock) {
-            linker
-                .func_wrap("alternet", "now", |_caller: wasmtime::Caller<'_, HostState>| -> i64 {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0)
-                })
-                .ok();
+impl AppManifest {
+    pub fn parse(json: &[u8]) -> Result<Self, AppError> {
+        let manifest: Self =
+            serde_json::from_slice(json).map_err(|e| AppError::InvalidManifest(e.to_string()))?;
+        if manifest.name.trim().is_empty() || manifest.name.len() > 100 {
+            return Err(AppError::InvalidManifest(
+                "the name is missing or too long".into(),
+            ));
         }
-
-        if policy.allows(Capability::ContentRead) {
-            // TODO v0.2.0: implement block read via NodeHandle
-            linker
-                .func_wrap("alternet", "content_read", |_caller: wasmtime::Caller<'_, HostState>, _cid_ptr: i32, _cid_len: i32| -> std::result::Result<i32, Trap> {
-                    Err(Trap::new("content_read: not yet implemented in v0.1.0"))
-                })
-                .ok();
+        if manifest.version.len() > 40 || manifest.description.len() > 2000 {
+            return Err(AppError::InvalidManifest("a field is too long".into()));
         }
-
-        if policy.allows(Capability::StorageWrite) {
-            // TODO v0.2.0: implement with quota-gated write
-            linker
-                .func_wrap("alternet", "storage_write", |_caller: wasmtime::Caller<'_, HostState>, _data_ptr: i32, _data_len: i32| -> std::result::Result<i32, Trap> {
-                    Err(Trap::new("storage_write: not yet implemented in v0.1.0"))
-                })
-                .ok();
-        }
-
-        if policy.allows(Capability::NetworkAccess) {
-            // TODO v0.2.0: allow only alter:// URIs, deny all others
-            linker
-                .func_wrap("alternet", "net_request", |_caller: wasmtime::Caller<'_, HostState>, _req_ptr: i32, _req_len: i32| -> std::result::Result<i32, Trap> {
-                    Err(Trap::new("net_request: not yet implemented in v0.1.0"))
-                })
-                .ok();
-        }
-
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .map_err(|e| AlterNetError::Network(format!(
-                "WASM instantiate (capability reddi olabilir): {e}"
-            )))?;
-
-        let func = instance
-            .get_typed_func::<i32, i32>(&mut store, &manifest.entrypoint)
-            .map_err(|e| AlterNetError::ManifestInvalid(format!(
-                "entrypoint '{}' bulunamadı: {e}", manifest.entrypoint
-            )))?;
-
-        let output = func.call(&mut store, input).map_err(|e| {
-            // Fuel bitti mi yoksa başka trap mı?
-            AlterNetError::Network(format!("WASM çalıştırma trap: {e}"))
-        })?;
-
-        let fuel_remaining = store.get_fuel().unwrap_or(0);
-        let log = std::mem::take(&mut store.data_mut().log);
-
-        Ok(AppRunResult { output, fuel_remaining, log })
+        Ok(manifest)
     }
 }
 
-/// Uygulama çalıştırma sonucu.
-#[derive(Debug, Clone)]
-pub struct AppRunResult {
-    /// entrypoint'in döndürdüğü değer.
-    pub output: i32,
-    /// Kalan fuel.
-    pub fuel_remaining: u64,
-    /// host_log çağrılarından biriken çıktı.
+/// Why an app was refused or stopped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AppError {
+    #[error("invalid app.json: {0}")]
+    InvalidManifest(String),
+    #[error("invalid WebAssembly module: {0}")]
+    InvalidModule(String),
+    #[error("the app needs `{0}`, which AlterNet does not offer")]
+    UnknownImport(String),
+    #[error("the app uses `{function}` without permission for `{capability}`")]
+    NotPermitted {
+        function: String,
+        capability: Capability,
+    },
+    #[error("the app has no function `{0}` of type () -> i32")]
+    MissingEntrypoint(String),
+    #[error("the app used up its computing budget")]
+    OutOfFuel,
+    #[error("the app used too much memory")]
+    MemoryLimit,
+    #[error("the app broke a rule of the sandbox: {0}")]
+    Violation(String),
+    #[error("the app crashed: {0}")]
+    Trap(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Instruction budget. Copying data costs one unit per byte.
+    pub fuel: u64,
+    pub memory_pages: usize,
+    pub wasm_bytes: usize,
+    pub output_bytes: usize,
+    pub log_lines: usize,
+    pub log_line_bytes: usize,
+    /// Sum of all keys and values an app may store.
+    pub storage_bytes: usize,
+    /// Page reads (own site and others) per run.
+    pub reads: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            fuel: 200_000_000,
+            memory_pages: 256,
+            wasm_bytes: 8 * 1024 * 1024,
+            output_bytes: 1024 * 1024,
+            log_lines: 100,
+            log_line_bytes: 1024,
+            storage_bytes: 1024 * 1024,
+            reads: 16,
+        }
+    }
+}
+
+/// Largest file an app can read at once.
+pub const MAX_READ: u64 = 4 * 1024 * 1024;
+
+/// Reads pages for an app. Called from a blocking thread.
+pub trait PageReader: Send {
+    /// A file of the app's own site.
+    fn own(&mut self, path: &str) -> Option<Vec<u8>>;
+    /// A page of any site, given as `alter://` address.
+    fn other(&mut self, uri: &str) -> Option<Vec<u8>>;
+}
+
+pub type AppStorage = BTreeMap<String, serde_bytes::ByteBuf>;
+
+pub struct RunInput {
+    pub granted: Vec<Capability>,
+    pub input: Vec<u8>,
+    pub storage: AppStorage,
+    pub pages: Box<dyn PageReader>,
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOutput {
+    /// Value returned by the entry point; 0 means success.
+    pub status: i32,
+    pub output: Vec<u8>,
     pub log: Vec<String>,
+    pub fuel_used: u64,
+    /// Storage after the run; `None` if unchanged.
+    pub storage: Option<AppStorage>,
 }
 
-// ═══════════════════════════════════════════════
-// Tests
-// ═══════════════════════════════════════════════
+struct Host {
+    limits: Limits,
+    store_limits: wasmi::StoreLimits,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    log: Vec<String>,
+    /// Result of the last read, fetched by the app with `result_read`.
+    result: Vec<u8>,
+    storage: AppStorage,
+    storage_changed: bool,
+    pages: Box<dyn PageReader>,
+    reads: usize,
+}
+
+type Caller<'a> = wasmi::Caller<'a, Host>;
+
+#[derive(Debug)]
+struct Violation(String);
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl wasmi::errors::HostError for Violation {}
+
+fn violation(text: impl Into<String>) -> wasmi::Error {
+    wasmi::Error::host(Violation(text.into()))
+}
+
+fn guest_memory(caller: &Caller<'_>) -> Result<wasmi::Memory, wasmi::Error> {
+    match caller.get_export(MEMORY_EXPORT) {
+        Some(wasmi::Extern::Memory(memory)) => Ok(memory),
+        _ => Err(violation("no exported memory named `memory`")),
+    }
+}
+
+fn guest_range(ptr: i32, len: i32, size: usize) -> Result<std::ops::Range<usize>, wasmi::Error> {
+    let start = ptr as u32 as usize;
+    let end = start
+        .checked_add(len as u32 as usize)
+        .filter(|end| *end <= size)
+        .ok_or_else(|| violation("pointer outside of the memory"))?;
+    Ok(start..end)
+}
+
+/// Copying is paid for, so host functions cannot multiply the work of an app.
+fn charge(caller: &mut Caller<'_>, bytes: usize) -> Result<(), wasmi::Error> {
+    match caller.get_fuel()?.checked_sub(bytes as u64) {
+        Some(left) => caller.set_fuel(left),
+        None => {
+            caller.set_fuel(0)?;
+            Err(wasmi::TrapCode::OutOfFuel.into())
+        }
+    }
+}
+
+fn read_guest(
+    caller: &mut Caller<'_>,
+    ptr: i32,
+    len: i32,
+    max: usize,
+) -> Result<Vec<u8>, wasmi::Error> {
+    if len as u32 as usize > max {
+        return Err(violation(format!("more than {max} bytes at once")));
+    }
+    let memory = guest_memory(caller)?;
+    let data = memory.data(&*caller);
+    let bytes = data[guest_range(ptr, len, data.len())?].to_vec();
+    charge(caller, bytes.len())?;
+    Ok(bytes)
+}
+
+fn read_text(
+    caller: &mut Caller<'_>,
+    ptr: i32,
+    len: i32,
+    max: usize,
+) -> Result<String, wasmi::Error> {
+    String::from_utf8(read_guest(caller, ptr, len, max)?)
+        .map_err(|_| violation("text is not UTF-8"))
+}
+
+fn write_guest(
+    caller: &mut Caller<'_>,
+    ptr: i32,
+    cap: i32,
+    src: &[u8],
+) -> Result<i32, wasmi::Error> {
+    let memory = guest_memory(caller)?;
+    let range = guest_range(ptr, cap, memory.data_size(&*caller))?;
+    let n = src.len().min(range.len());
+    charge(caller, n)?;
+    memory.data_mut(&mut *caller)[range.start..range.start + n].copy_from_slice(&src[..n]);
+    Ok(n as i32)
+}
+
+fn size(len: usize) -> i32 {
+    i32::try_from(len).unwrap_or(i32::MAX)
+}
+
+fn read_page(
+    mut caller: Caller<'_>,
+    ptr: i32,
+    len: i32,
+    read: fn(&mut dyn PageReader, &str) -> Option<Vec<u8>>,
+) -> Result<i32, wasmi::Error> {
+    let target = read_text(&mut caller, ptr, len, 4096)?;
+    let host = caller.data_mut();
+    host.reads += 1;
+    if host.reads > host.limits.reads {
+        return Err(violation("too many pages read"));
+    }
+    host.result = Vec::new();
+    match read(&mut *host.pages, &target) {
+        Some(data) => {
+            host.result = data;
+            Ok(size(host.result.len()))
+        }
+        None => Ok(-1),
+    }
+}
+
+/// Capability a host function needs, or `Err` if it does not exist.
+fn required(function: &str) -> Result<Option<Capability>, ()> {
+    match function {
+        "log" | "input_len" | "input_read" | "output_write" | "result_read" | "site_read" => {
+            Ok(None)
+        }
+        "now_ms" => Ok(Some(Capability::Clock)),
+        "storage_get" | "storage_set" => Ok(Some(Capability::Storage)),
+        "fetch" => Ok(Some(Capability::Network)),
+        _ => Err(()),
+    }
+}
+
+fn link(linker: &mut wasmi::Linker<Host>, function: &str) -> Result<(), wasmi::Error> {
+    match function {
+        "log" => linker.func_wrap(
+            HOST_MODULE,
+            "log",
+            |mut caller: Caller<'_>, ptr: i32, len: i32| -> Result<(), wasmi::Error> {
+                let max = caller.data().limits.log_line_bytes;
+                let line = read_guest(&mut caller, ptr, len, max)?;
+                let host = caller.data_mut();
+                if host.log.len() < host.limits.log_lines {
+                    host.log.push(String::from_utf8_lossy(&line).into_owned());
+                }
+                Ok(())
+            },
+        ),
+        "input_len" => linker.func_wrap(HOST_MODULE, "input_len", |caller: Caller<'_>| {
+            size(caller.data().input.len())
+        }),
+        "input_read" => linker.func_wrap(
+            HOST_MODULE,
+            "input_read",
+            |mut caller: Caller<'_>, ptr: i32, cap: i32| -> Result<i32, wasmi::Error> {
+                let input = std::mem::take(&mut caller.data_mut().input);
+                let written = write_guest(&mut caller, ptr, cap, &input);
+                caller.data_mut().input = input;
+                written
+            },
+        ),
+        "output_write" => linker.func_wrap(
+            HOST_MODULE,
+            "output_write",
+            |mut caller: Caller<'_>, ptr: i32, len: i32| -> Result<(), wasmi::Error> {
+                let host = caller.data();
+                let left = host.limits.output_bytes - host.output.len();
+                let data = read_guest(&mut caller, ptr, len, left)?;
+                caller.data_mut().output.extend_from_slice(&data);
+                Ok(())
+            },
+        ),
+        "result_read" => linker.func_wrap(
+            HOST_MODULE,
+            "result_read",
+            |mut caller: Caller<'_>, ptr: i32, cap: i32| -> Result<i32, wasmi::Error> {
+                let result = std::mem::take(&mut caller.data_mut().result);
+                let written = write_guest(&mut caller, ptr, cap, &result);
+                caller.data_mut().result = result;
+                written
+            },
+        ),
+        "site_read" => linker.func_wrap(
+            HOST_MODULE,
+            "site_read",
+            |caller: Caller<'_>, ptr: i32, len: i32| {
+                read_page(caller, ptr, len, |pages, path| pages.own(path))
+            },
+        ),
+        "fetch" => linker.func_wrap(
+            HOST_MODULE,
+            "fetch",
+            |caller: Caller<'_>, ptr: i32, len: i32| {
+                read_page(caller, ptr, len, |pages, uri| pages.other(uri))
+            },
+        ),
+        "now_ms" => linker.func_wrap(HOST_MODULE, "now_ms", |_: Caller<'_>| -> i64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64)
+        }),
+        "storage_get" => linker.func_wrap(
+            HOST_MODULE,
+            "storage_get",
+            |mut caller: Caller<'_>, key: i32, key_len: i32| -> Result<i32, wasmi::Error> {
+                let key = read_text(&mut caller, key, key_len, 256)?;
+                let host = caller.data_mut();
+                let value = host.storage.get(&key).map(|v| v.to_vec());
+                let len = value.as_ref().map_or(-1, |v| size(v.len()));
+                charge(&mut caller, value.as_ref().map_or(0, Vec::len))?;
+                caller.data_mut().result = value.unwrap_or_default();
+                Ok(len)
+            },
+        ),
+        "storage_set" => linker.func_wrap(
+            HOST_MODULE,
+            "storage_set",
+            |mut caller: Caller<'_>,
+             key: i32,
+             key_len: i32,
+             value: i32,
+             value_len: i32|
+             -> Result<i32, wasmi::Error> {
+                let max = caller.data().limits.storage_bytes;
+                let key = read_text(&mut caller, key, key_len, 256)?;
+                let value = read_guest(&mut caller, value, value_len, max)?;
+                let entries = caller.data().storage.len();
+                charge(&mut caller, entries * 16)?;
+                let host = caller.data_mut();
+                let others: usize = host
+                    .storage
+                    .iter()
+                    .filter(|(k, _)| **k != key)
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum();
+                if others + key.len() + value.len() > max {
+                    return Ok(-1);
+                }
+                if value.is_empty() {
+                    host.storage.remove(&key);
+                } else {
+                    host.storage.insert(key, value.into());
+                }
+                host.storage_changed = true;
+                Ok(0)
+            },
+        ),
+        _ => return Err(violation("unknown function")),
+    }
+    .map(|_| ())
+    .map_err(|e| wasmi::Error::new(e.to_string()))
+}
+
+fn run_error(error: wasmi::Error) -> AppError {
+    use wasmi::errors::ErrorKind;
+    if let Some(violation) = error.downcast_ref::<Violation>() {
+        return AppError::Violation(violation.0.clone());
+    }
+    match error.as_trap_code() {
+        Some(wasmi::TrapCode::OutOfFuel) => return AppError::OutOfFuel,
+        Some(wasmi::TrapCode::GrowthOperationLimited) => return AppError::MemoryLimit,
+        _ => {}
+    }
+    match error.kind() {
+        ErrorKind::Fuel(_) => AppError::OutOfFuel,
+        ErrorKind::Memory(_) => AppError::MemoryLimit,
+        _ => AppError::Trap(error.to_string()),
+    }
+}
+
+/// Runs an app to completion. Blocking and CPU-bound.
+pub fn run(manifest: &AppManifest, wasm: &[u8], input: RunInput) -> Result<RunOutput, AppError> {
+    let limits = input.limits;
+    if wasm.len() > limits.wasm_bytes {
+        return Err(AppError::InvalidModule("the file is too large".into()));
+    }
+    let mut config = wasmi::Config::default();
+    config
+        .consume_fuel(true)
+        .allow_start_fn(false)
+        .wasm_multi_memory(false)
+        .enforced_limits(wasmi::EnforcedLimits::strict());
+    let engine = wasmi::Engine::new(&config);
+    let module =
+        wasmi::Module::new(&engine, wasm).map_err(|e| AppError::InvalidModule(e.to_string()))?;
+
+    let mut linker = wasmi::Linker::new(&engine);
+    let mut linked = Vec::new();
+    for import in module.imports() {
+        let name = import.name();
+        let unknown = || AppError::UnknownImport(format!("{}.{name}", import.module()));
+        if import.module() != HOST_MODULE || !matches!(import.ty(), wasmi::ExternType::Func(_)) {
+            return Err(unknown());
+        }
+        if let Some(capability) = required(name).map_err(|()| unknown())?
+            && !(manifest.capabilities.contains(&capability) && input.granted.contains(&capability))
+        {
+            return Err(AppError::NotPermitted {
+                function: name.to_string(),
+                capability,
+            });
+        }
+        if !linked.contains(&name) {
+            link(&mut linker, name).map_err(|e| AppError::Trap(e.to_string()))?;
+            linked.push(name);
+        }
+    }
+
+    let host = Host {
+        limits,
+        store_limits: wasmi::StoreLimitsBuilder::new()
+            .memory_size(limits.memory_pages * WASM_PAGE_SIZE)
+            .memories(1)
+            .tables(1)
+            .table_elements(10_000)
+            .instances(1)
+            .trap_on_grow_failure(true)
+            .build(),
+        input: input.input,
+        output: Vec::new(),
+        log: Vec::new(),
+        result: Vec::new(),
+        storage: input.storage,
+        storage_changed: false,
+        pages: input.pages,
+        reads: 0,
+    };
+    let mut store = wasmi::Store::new(&engine, host);
+    store.limiter(|host| &mut host.store_limits);
+    store.set_fuel(limits.fuel).map_err(run_error)?;
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(run_error)?;
+    let entry = instance
+        .get_typed_func::<(), i32>(&store, &manifest.entrypoint)
+        .map_err(|_| AppError::MissingEntrypoint(manifest.entrypoint.clone()))?;
+    let status = entry.call(&mut store, ()).map_err(run_error)?;
+    let fuel_used = limits.fuel - store.get_fuel().unwrap_or(0);
+    let host = store.into_data();
+    Ok(RunOutput {
+        status,
+        output: host.output,
+        log: host.log,
+        fuel_used,
+        storage: host.storage_changed.then_some(host.storage),
+    })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // i32 alıp 1 ekleyen basit modül (host fonksiyonu import etmez).
-    const ADD_ONE_WAT: &str = r#"
-        (module
-          (func (export "entry") (param i32) (result i32)
-            local.get 0
-            i32.const 1
-            i32.add))
-    "#;
+    struct Pages;
 
-    // alternet.now (Clock) import eden modül.
-    const NEEDS_CLOCK_WAT: &str = r#"
-        (module
-          (import "alternet" "now" (func $now (result i64)))
-          (func (export "entry") (param i32) (result i32)
-            call $now
-            i32.wrap_i64))
-    "#;
+    impl PageReader for Pages {
+        fn own(&mut self, path: &str) -> Option<Vec<u8>> {
+            (path == "/data.txt").then(|| b"own data".to_vec())
+        }
 
-    // Sonsuz döngü — fuel limitini tüketmeli.
-    const INFINITE_LOOP_WAT: &str = r#"
-        (module
-          (func (export "entry") (param i32) (result i32)
-            (loop $l (br $l))
-            i32.const 0))
-    "#;
+        fn other(&mut self, _: &str) -> Option<Vec<u8>> {
+            Some(b"other site".to_vec())
+        }
+    }
 
-    // WAT metnini doğrudan bytes olarak kullanırız; wasmtime `wat` feature'ı
-    // `Module::new` içinde metni ikiliye çevirir. Hash, geçirdiğimiz bytes üzerinden
-    // hesaplandığından (`wasm_cid`) verify ile tutarlıdır.
-    fn signed(wat: &str, entry: &str, caps: Vec<Capability>) -> (AppManifest, Vec<u8>, Keypair) {
-        let wasm = wat.as_bytes().to_vec();
-        let kp = Keypair::generate_ed25519();
-        let manifest = create_app_manifest(
-            &kp,
-            "test-app".into(),
-            "Test".into(),
-            "1.0".into(),
-            entry.into(),
-            caps,
-            &wasm,
+    fn exec(
+        capabilities: &[Capability],
+        granted: &[Capability],
+        wat: &str,
+    ) -> Result<RunOutput, AppError> {
+        let manifest = AppManifest {
+            name: "test".into(),
+            version: String::new(),
+            description: String::new(),
+            entrypoint: "run".into(),
+            capabilities: capabilities.to_vec(),
+        };
+        run(
+            &manifest,
+            &wat::parse_str(wat).unwrap(),
+            RunInput {
+                granted: granted.to_vec(),
+                input: b"hello".to_vec(),
+                storage: AppStorage::new(),
+                pages: Box::new(Pages),
+                limits: Limits {
+                    fuel: 1_000_000,
+                    memory_pages: 4,
+                    ..Limits::default()
+                },
+            },
         )
-        .unwrap();
-        (manifest, wasm, kp)
     }
 
-    #[test]
-    fn app_manifest_sign_verify() {
-        let (manifest, wasm, _) = signed(ADD_ONE_WAT, "entry", vec![]);
-        assert!(verify_app(&manifest, &wasm).is_ok());
-    }
+    const ECHO: &str = r#"(module
+        (import "alternet" "input_read" (func $in (param i32 i32) (result i32)))
+        (import "alternet" "output_write" (func $out (param i32 i32)))
+        (memory (export "memory") 1)
+        (func (export "run") (result i32)
+            (call $out (i32.const 0) (call $in (i32.const 0) (i32.const 100)))
+            (i32.const 7)))"#;
 
     #[test]
-    fn app_verify_rejects_tampered_wasm() {
-        let (manifest, _wasm, _) = signed(ADD_ONE_WAT, "entry", vec![]);
-        let other = NEEDS_CLOCK_WAT.as_bytes().to_vec();
-        // Farklı WASM → hash uyuşmaz → reddedilir
-        assert!(verify_app(&manifest, &other).is_err());
-    }
-
-    #[test]
-    fn app_runs_pure_function() {
-        let (manifest, wasm, _) = signed(ADD_ONE_WAT, "entry", vec![]);
-        let host = AppHost::new().unwrap();
-        let result = host
-            .run_app(&manifest, &wasm, &AppPolicy::deny_all(), 41, 100_000)
-            .unwrap();
-        assert_eq!(result.output, 42, "entry(41) = 42");
-    }
-
-    #[test]
-    fn capability_granted_clock_runs() {
-        let (manifest, wasm, _) = signed(NEEDS_CLOCK_WAT, "entry", vec![Capability::Clock]);
-        let host = AppHost::new().unwrap();
-        let policy = AppPolicy::with(vec![Capability::Clock]);
-        let result = host.run_app(&manifest, &wasm, &policy, 0, 1_000_000);
-        assert!(result.is_ok(), "Clock verilince now() çağrısı çalışmalı");
-    }
-
-    #[test]
-    fn capability_denied_clock_fails() {
-        // Modül alternet.now import ediyor ama Clock verilmedi → instantiation başarısız.
-        let (manifest, wasm, _) = signed(NEEDS_CLOCK_WAT, "entry", vec![Capability::Clock]);
-        let host = AppHost::new().unwrap();
-        let policy = AppPolicy::deny_all(); // izin yok
-        let result = host.run_app(&manifest, &wasm, &policy, 0, 1_000_000);
-        assert!(
-            result.is_err(),
-            "Clock verilmeyince now() import'u çözülemez — capability reddi"
+    fn echo() {
+        let out = exec(&[], &[], ECHO).unwrap();
+        assert_eq!(
+            (out.status, out.output.as_slice()),
+            (7, b"hello".as_slice())
         );
+        assert!(out.fuel_used > 0 && out.storage.is_none());
     }
 
     #[test]
-    fn fuel_limit_stops_infinite_loop() {
-        let (manifest, wasm, _) = signed(INFINITE_LOOP_WAT, "entry", vec![]);
-        let host = AppHost::new().unwrap();
-        // Düşük fuel → sonsuz döngü trap etmeli (DoS koruması)
-        let result = host.run_app(&manifest, &wasm, &AppPolicy::deny_all(), 0, 10_000);
-        assert!(result.is_err(), "fuel bitince çalıştırma trap etmeli");
+    fn capability_must_be_requested_and_granted() {
+        let wat = r#"(module (import "alternet" "now_ms" (func $now (result i64)))
+            (func (export "run") (result i32) (i32.wrap_i64 (call $now))))"#;
+        let clock = [Capability::Clock];
+        assert!(exec(&clock, &clock, wat).is_ok());
+        for (requested, granted) in [(&clock[..], &[][..]), (&[], &clock)] {
+            assert!(matches!(
+                exec(requested, granted, wat),
+                Err(AppError::NotPermitted { .. })
+            ));
+        }
     }
 
     #[test]
-    fn deny_all_is_default() {
-        let policy = AppPolicy::default();
-        assert!(!policy.allows(Capability::Clock));
-        assert!(!policy.allows(Capability::NetworkAccess));
+    fn foreign_imports_are_refused() {
+        let wat = r#"(module (import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
+            (func (export "run") (result i32) (i32.const 0)))"#;
+        assert!(matches!(
+            exec(&[], &[], wat),
+            Err(AppError::UnknownImport(_))
+        ));
+    }
+
+    #[test]
+    fn runaway_apps_are_stopped() {
+        let endless = r#"(module (func (export "run") (result i32) (loop (br 0)) (i32.const 0)))"#;
+        assert_eq!(exec(&[], &[], endless).unwrap_err(), AppError::OutOfFuel);
+        let hungry = r#"(module (memory (export "memory") 1)
+            (func (export "run") (result i32) (memory.grow (i32.const 100))))"#;
+        assert_eq!(exec(&[], &[], hungry).unwrap_err(), AppError::MemoryLimit);
+        let pointer = r#"(module (import "alternet" "output_write" (func $out (param i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "run") (result i32) (call $out (i32.const -8) (i32.const 100)) (i32.const 0)))"#;
+        assert!(matches!(
+            exec(&[], &[], pointer),
+            Err(AppError::Violation(_))
+        ));
+    }
+
+    #[test]
+    fn storage_and_own_files() {
+        let wat = r#"(module
+            (import "alternet" "storage_set" (func $set (param i32 i32 i32 i32) (result i32)))
+            (import "alternet" "storage_get" (func $get (param i32 i32) (result i32)))
+            (import "alternet" "site_read" (func $site (param i32 i32) (result i32)))
+            (import "alternet" "result_read" (func $read (param i32 i32) (result i32)))
+            (import "alternet" "output_write" (func $out (param i32 i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "key")
+            (data (i32.const 10) "/data.txt")
+            (func (export "run") (result i32)
+                (drop (call $set (i32.const 0) (i32.const 3) (i32.const 0) (i32.const 2)))
+                (drop (call $site (i32.const 10) (i32.const 9)))
+                (call $out (i32.const 100) (call $read (i32.const 100) (i32.const 50)))
+                (call $get (i32.const 0) (i32.const 3))))"#;
+        let caps = [Capability::Storage];
+        let out = exec(&caps, &caps, wat).unwrap();
+        assert_eq!(out.status, 2);
+        assert_eq!(out.output, b"own data");
+        assert_eq!(out.storage.unwrap()["key"].as_slice(), b"ke");
+    }
+
+    #[test]
+    fn manifests() {
+        let m = AppManifest::parse(br#"{"name":"Clock","capabilities":["clock"]}"#).unwrap();
+        assert_eq!(m.entrypoint, "run");
+        for bad in [
+            r#"{"name":""}"#,
+            r#"{"name":"x","capabilities":["files"]}"#,
+            "nope",
+        ] {
+            assert!(AppManifest::parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

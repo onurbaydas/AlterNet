@@ -1,262 +1,146 @@
-//! # AlterNet Cryptographic Primitives
-//!
-//! X25519 Diffie-Hellman, AES-256-GCM şifreleme, Safety Number türetme.
-//!
-//! **Manifesto III:** Güvenlik seçenek değil varsayılandır — kapatma kodu yoktur.
-//! **Manifesto VII:** Şifreleme devre dışı bırakılamaz çünkü devre dışı bırakma kodu yoktur.
-//!
-//! ## Tehdit Modeli
-//! - **Korunan:** Pasif gözlemci (AES-256-GCM + ephemeral DH)
-//! - **Korunan:** Aktif MITM (Safety Number ile doğrulanabilir)
-//! - **Sınır:** Kuantum bilgisayar X25519'u kırabilir (gelecek: post-quantum)
-//!
-//! Kaynak: AlterChat crypto.rs (mesajlaşma spesifik parçalar çıkarılmış).
+//! Symmetric and public-key encryption built from X25519, HKDF, Argon2id and
+//! AES-256-GCM.
 
+use crate::error::{AlterNetError, Result};
+use crate::util::os_random;
 use aes_gcm::{
-    Aes256Gcm, Key, Nonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, rand_core::RngCore},
+    Aes256Gcm, Key,
+    aead::{Aead, KeyInit},
 };
+use argon2::Argon2;
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use sha2::Sha256;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
+use zeroize::Zeroizing;
 
-// ═══════════════════════════════════════════════
-// Şifreli Payload
-// ═══════════════════════════════════════════════
+const NONCE_LEN: usize = 12;
 
-#[derive(Serialize, Deserialize, Clone, Debug, Zeroize, ZeroizeOnDrop)]
-pub struct EncryptedPayload {
-    pub ephemeral_pubkey: [u8; 32],
-    pub nonce: [u8; 12],
-    pub ciphertext: Vec<u8>,
+/// AES-256-GCM key material that is wiped from memory when dropped.
+pub type SecretKey = Zeroizing<[u8; 32]>;
+
+fn cipher(key: &[u8; 32]) -> Aes256Gcm {
+    let key: &Key<Aes256Gcm> = key.into();
+    Aes256Gcm::new(key)
 }
 
-/// Alıcının X25519 public key'i ile şifrele.
-///
-/// Ephemeral DH: her şifreleme için yeni anahtar çifti üretilir.
-/// Forward secrecy: geçmiş mesajlar, gelecekteki anahtar ifşasından etkilenmez.
-pub fn encrypt_for_peer(
-    recipient_pubkey_bytes: &[u8; 32],
-    plaintext: &[u8],
-) -> Result<EncryptedPayload, &'static str> {
-    let recipient_pubkey = X25519PublicKey::from(*recipient_pubkey_bytes);
-
-    let ephemeral_secret = EphemeralSecret::random_from_rng(OsRng);
-    let ephemeral_pubkey = X25519PublicKey::from(&ephemeral_secret);
-
-    let shared_secret = ephemeral_secret.diffie_hellman(&recipient_pubkey);
-
-    let key = Key::<Aes256Gcm>::from_slice(shared_secret.as_bytes());
-    let cipher = Aes256Gcm::new(key);
-
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext)
-        .map_err(|_| "Encryption failed")?;
-
-    Ok(EncryptedPayload {
-        ephemeral_pubkey: *ephemeral_pubkey.as_bytes(),
-        nonce: nonce.into(),
-        ciphertext,
-    })
-}
-
-/// Kendi static X25519 secret key'imizle çöz.
-pub fn decrypt_for_me(
-    my_secret_bytes: &[u8; 32],
-    payload: &EncryptedPayload,
-) -> Result<Vec<u8>, &'static str> {
-    let my_secret = StaticSecret::from(*my_secret_bytes);
-    let sender_ephemeral_pubkey = X25519PublicKey::from(payload.ephemeral_pubkey);
-
-    let shared_secret = my_secret.diffie_hellman(&sender_ephemeral_pubkey);
-
-    let key = Key::<Aes256Gcm>::from_slice(shared_secret.as_bytes());
-    let cipher = Aes256Gcm::new(key);
-
-    let nonce = Nonce::from_slice(&payload.nonce);
-
-    let plaintext = cipher
-        .decrypt(nonce, payload.ciphertext.as_ref())
-        .map_err(|_| "Decryption failed")?;
-    Ok(plaintext)
-}
-
-/// Rastgele 32-byte static secret üret.
-pub fn generate_static_secret() -> [u8; 32] {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    bytes
-}
-
-/// Static secret'tan public key türet.
-pub fn get_public_key(secret_bytes: &[u8; 32]) -> [u8; 32] {
-    let secret = StaticSecret::from(*secret_bytes);
-    let pubkey = X25519PublicKey::from(&secret);
-    *pubkey.as_bytes()
-}
-
-// ═══════════════════════════════════════════════
-// Opsiyonel İçerik Şifreleme (Simetrik AES-256-GCM)
-// ═══════════════════════════════════════════════
-//
-// Manifesto III: Şifreleme bir **ek katmandır**, kapatma bayrağı DEĞİLDİR. Transport
-// şifrelemesi (Noise) her zaman açıktır; bu, yayıncının içeriği **anahtar paylaşılmadan
-// okunamaz** kılmak için seçebileceği üst katmandır. Anahtar manifest dışında, kullanıcı
-// kanalıyla paylaşılır (Manifesto I: anahtar dağıtımı için merkezi otorite yok).
-//
-// Tehdit: DHT enumeration ile blok içerikleri okunabilir (bloklar cleartext). Bu katman
-// onu engeller: bloklar şifreliyse CID = BLAKE3(ciphertext) ve içerik anahtarsız anlamsız.
-
-/// Bir parola/passphrase'den içerik şifreleme anahtarı türet (BLAKE3 KDF).
-///
-/// Aynı passphrase her zaman aynı anahtarı üretir → alıcı yalnızca passphrase'i bilerek
-/// içeriği çözebilir. Salt olarak sabit domain separator kullanılır (deterministik).
-pub fn derive_content_key(passphrase: &str) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"AlterNet_ContentKey_v1");
-    hasher.update(passphrase.as_bytes());
-    *hasher.finalize().as_bytes()
-}
-
-/// İçeriği simetrik anahtarla şifrele. Çıktı: `nonce(12) || ciphertext`.
-pub fn encrypt_content(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext)
-        .map_err(|_| "content encryption failed")?;
-    let mut out = nonce.to_vec();
+/// Encrypts with a fresh random nonce. Output: `nonce || ciphertext || tag`.
+pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
+    let nonce = os_random::<NONCE_LEN>();
+    let ciphertext = cipher(key)
+        .encrypt((&nonce).into(), plaintext)
+        .map_err(|_| AlterNetError::Crypto("encryption failed".into()))?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-/// `nonce(12) || ciphertext` biçimindeki içeriği çöz.
-pub fn decrypt_content(key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if payload.len() < 12 {
-        return Err("content payload too short");
+/// Reverses [`seal`]. Fails if the key is wrong or the data was modified.
+pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, ciphertext) = sealed
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or_else(|| AlterNetError::Crypto("ciphertext is too short".into()))?;
+    cipher(key)
+        .decrypt(nonce.into(), ciphertext)
+        .map_err(|_| AlterNetError::Crypto("decryption failed (wrong key or damaged data)".into()))
+}
+
+/// Derives a key from a password with Argon2id (64 MiB, 3 passes).
+pub fn derive_password_key(password: &str, salt: &[u8; 16]) -> Result<SecretKey> {
+    let params = argon2::Params::new(64 * 1024, 3, 1, Some(32))
+        .map_err(|e| AlterNetError::Crypto(e.to_string()))?;
+    let argon = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(password.as_bytes(), salt, key.as_mut())
+        .map_err(|e| AlterNetError::Crypto(e.to_string()))?;
+    Ok(key)
+}
+
+/// Message encrypted to the holder of an X25519 secret key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SealedBox {
+    pub ephemeral: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    pub ciphertext: Vec<u8>,
+}
+
+pub fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+    X25519Public::from(&StaticSecret::from(*secret)).to_bytes()
+}
+
+/// Both public keys are bound into the derived key, so a box cannot be
+/// re-targeted to another recipient.
+fn box_key(shared: &[u8; 32], ephemeral: &[u8; 32], recipient: &[u8; 32]) -> SecretKey {
+    let mut info = Vec::with_capacity(96);
+    info.extend_from_slice(b"alternet sealed box v1");
+    info.extend_from_slice(ephemeral);
+    info.extend_from_slice(recipient);
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, shared)
+        .expand(&info, key.as_mut())
+        .expect("32 bytes is a valid HKDF output length");
+    key
+}
+
+pub fn seal_to(recipient: &[u8; 32], plaintext: &[u8]) -> Result<SealedBox> {
+    let secret = StaticSecret::from(os_random::<32>());
+    let ephemeral = X25519Public::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&X25519Public::from(*recipient));
+    if !shared.was_contributory() {
+        return Err(AlterNetError::Crypto("recipient key is not usable".into()));
     }
-    let (nonce_bytes, ciphertext) = payload.split_at(12);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
-        .map_err(|_| "content decryption failed (wrong key?)")
+    let key = box_key(shared.as_bytes(), &ephemeral, recipient);
+    Ok(SealedBox {
+        ephemeral,
+        ciphertext: seal(&key, plaintext)?,
+    })
 }
 
-// ═══════════════════════════════════════════════
-// DHT Anahtar Türetme — AlterNet Manifest'leri İçin
-// ═══════════════════════════════════════════════
-
-use libp2p::kad::RecordKey;
-use sha2::{Digest, Sha256};
-
-/// Manifest DHT anahtarı: pubkey_hex → SHA256 hash.
-///
-/// AlterChat'teki `get_dht_mailbox_key` pattern'inden adapte edilmiş.
-/// Anahtar, yayıncının pubkey hex'inin hash'idir — deterministik ve çakışmasız.
-pub fn get_dht_manifest_key(pubkey_hex: &str) -> RecordKey {
-    let mut hasher = Sha256::new();
-    hasher.update(pubkey_hex.as_bytes());
-    hasher.update(b"_alternet_manifest");
-    let result = hasher.finalize();
-    RecordKey::new(&result.as_slice())
-}
-
-/// Revokasyon listesi DHT anahtarı (gelecek kullanım).
-pub fn get_dht_revocation_key(pubkey_hex: &str) -> RecordKey {
-    let mut hasher = Sha256::new();
-    hasher.update(pubkey_hex.as_bytes());
-    hasher.update(b"_alternet_revocation");
-    let result = hasher.finalize();
-    RecordKey::new(&result.as_slice())
-}
-
-// ═══════════════════════════════════════════════
-// Safety Number — Site Doğrulaması
-// ═══════════════════════════════════════════════
-
-/// İki peer arasında 60 haneli güvenlik numarası türet.
-///
-/// Signal benzeri: her iki tarafta aynı sayı görünür.
-/// Kullanıcılar bunu karşılaştırarak MITM saldırısı tespit edebilir.
-///
-/// Manifesto IV: Güven imzalı kriptografik kanıtlarla inşa edilir.
-pub fn derive_safety_number(my_pubkey: &[u8; 32], peer_pubkey: &[u8; 32]) -> String {
-    let mut hasher = Sha256::new();
-    let (first, second) = if my_pubkey < peer_pubkey {
-        (my_pubkey, peer_pubkey)
-    } else {
-        (peer_pubkey, my_pubkey)
-    };
-    hasher.update(first);
-    hasher.update(second);
-    hasher.update(b"AlterNet_SafetyNumber_v1");
-    let hash = hasher.finalize();
-    let nums: Vec<u8> = hash.iter().take(30).copied().collect();
-    nums.chunks(6)
-        .map(|chunk| {
-            let n: u64 = chunk.iter().fold(0u64, |acc, &b| acc * 256 + b as u64) % 1_000_000_000_000;
-            format!("{:012}", n)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-// ═══════════════════════════════════════════════
-// Şifreli X25519 Secret Yönetimi
-// ═══════════════════════════════════════════════
-
-/// Şifreli X25519 secret'ı yükle veya oluştur (Manifesto III).
-pub fn load_or_generate_encrypted_x25519_secret(path: &str, password: &str) -> [u8; 32] {
-    #[allow(clippy::collapsible_if)]
-    if let Ok(bytes) = std::fs::read(path) {
-        if let Ok(decrypted) = crate::secure_storage::decrypt_file_data(password, &bytes) {
-            if decrypted.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&decrypted);
-                return arr;
-            }
-        }
+pub fn open_box(secret: &[u8; 32], sealed: &SealedBox) -> Result<Vec<u8>> {
+    let shared = StaticSecret::from(*secret).diffie_hellman(&X25519Public::from(sealed.ephemeral));
+    if !shared.was_contributory() {
+        return Err(AlterNetError::Crypto("sender key is not usable".into()));
     }
-    let secret = generate_static_secret();
-    let encrypted = crate::secure_storage::encrypt_file_data(password, &secret);
-    let _ = std::fs::write(path, encrypted);
-    secret
+    let key = box_key(shared.as_bytes(), &sealed.ephemeral, &x25519_public(secret));
+    open(&key, &sealed.ciphertext)
 }
 
 #[cfg(test)]
-mod content_encryption_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn content_encrypt_decrypt_round_trip() {
-        let key = derive_content_key("gizli-parola");
-        let data = b"Manifesto III: Sifreleme bir ek katmandir, kapatma kodu yoktur.";
-        let enc = encrypt_content(&key, data).unwrap();
-        assert_ne!(enc, data, "sifreli metin acik metinden farkli olmali");
-        let dec = decrypt_content(&key, &enc).unwrap();
-        assert_eq!(dec, data, "round-trip byte-perfect");
+    fn seal_round_trip_and_tamper_detection() {
+        let key = os_random::<32>();
+        let mut sealed = seal(&key, b"hello").unwrap();
+        assert_eq!(open(&key, &sealed).unwrap(), b"hello");
+        assert_ne!(sealed, seal(&key, b"hello").unwrap(), "nonces must differ");
+        *sealed.last_mut().unwrap() ^= 1;
+        assert!(open(&key, &sealed).is_err());
+        assert!(open(&key, b"short").is_err());
     }
 
     #[test]
-    fn content_wrong_key_fails() {
-        let key1 = derive_content_key("dogru");
-        let key2 = derive_content_key("yanlis");
-        let enc = encrypt_content(&key1, b"sir").unwrap();
-        assert!(decrypt_content(&key2, &enc).is_err(), "yanlis anahtar cozemez");
+    fn sealed_box_only_opens_for_recipient() {
+        let alice = os_random::<32>();
+        let bob = os_random::<32>();
+        let sealed = seal_to(&x25519_public(&alice), b"for alice").unwrap();
+        assert_eq!(open_box(&alice, &sealed).unwrap(), b"for alice");
+        assert!(open_box(&bob, &sealed).is_err());
     }
 
     #[test]
-    fn derive_content_key_deterministic() {
-        // Ayni passphrase her zaman ayni anahtar → alici yalnizca passphrase'i bilir
-        assert_eq!(derive_content_key("ayni"), derive_content_key("ayni"));
-        assert_ne!(derive_content_key("a"), derive_content_key("b"));
+    fn low_order_public_key_is_refused() {
+        assert!(seal_to(&[0u8; 32], b"x").is_err());
     }
 
     #[test]
-    fn content_corrupt_payload_rejected() {
-        let key = derive_content_key("p");
-        assert!(decrypt_content(&key, b"kisa").is_err(), "kisa payload reddedilmeli");
+    fn password_key_depends_on_password_and_salt() {
+        let a = derive_password_key("one", &[1; 16]).unwrap();
+        assert_eq!(*a, *derive_password_key("one", &[1; 16]).unwrap());
+        assert_ne!(*a, *derive_password_key("two", &[1; 16]).unwrap());
+        assert_ne!(*a, *derive_password_key("one", &[2; 16]).unwrap());
     }
 }

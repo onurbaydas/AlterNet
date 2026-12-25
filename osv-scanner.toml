@@ -1,0 +1,48 @@
+# OSV-Scanner configuration. The first two entries mirror .cargo/audit.toml. The
+# others are notices that a crate is no longer maintained, not vulnerabilities;
+# all of these crates come in through other dependencies.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0071"
+ignoreUntil = 2027-06-01
+reason = "rsa 0.9 through arti 0.49: the Tor client only verifies RSA signatures and holds no RSA private key."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+ignoreUntil = 2027-06-01
+reason = "crypto-bigint 0.5 is an optional dependency recorded in Cargo.lock but not compiled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+ignoreUntil = 2027-06-01
+reason = "paste (unmaintained): build-time macro used by netlink-packet-core, through libp2p."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+ignoreUntil = 2027-06-01
+reason = "bincode (unmaintained): optional dependency of typed-index-collections, not compiled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542"
+ignoreUntil = 2027-06-01
+reason = "humantime (unmaintained): parses durations in the configuration of arti."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-06-01
+reason = "chrono (unmaintained): optional dependency of serde_with, not compiled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+ignoreUntil = 2027-06-01
+reason = "zvariant (unmaintained): D-Bus client of Tauri plugins on Linux."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+ignoreUntil = 2027-06-01
+reason = "zbus_names (unmaintained): D-Bus client of Tauri plugins on Linux."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+ignoreUntil = 2027-06-01
+reason = "zvariant_derive (unmaintained): D-Bus client of Tauri plugins on Linux."

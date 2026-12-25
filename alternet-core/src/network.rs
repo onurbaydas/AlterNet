@@ -1,1136 +1,1380 @@
-//! # AlterNet Network Layer — libp2p Swarm & P2P Bağlantısı
+//! The peer-to-peer node: transports, DHT, direct requests and relaying.
 //!
-//! AlterNet'in ağ katmanı: Kademlia DHT, mDNS yerel keşif,
-//! request-response blok değişimi, NAT traversal.
-//!
-//! **Manifesto I:** Hiçbir merkezi node otorite değildir. Bootstrap node'lar opsiyoneldir.
-//! **Manifesto VI:** mDNS ile sıfır yapılandırmayla yerel ağda çalışır.
-//!
-//! ## Tehdit Modeli
-//! - **Korunan:** MITM saldırısı (Noise Protocol, Ed25519 peer kimliği)
-//! - **Korunan:** Replay (Noise protokolü nonce ile önler)
-//! - **Sınır:** DHT eclipse saldırısı (S/Kademlia ile azaltılabilir — gelecek geliştirme)
-//! - **Sınır:** Sybil saldırısı (PoW eklenebilir — Faz 4)
+//! [`spawn`] starts the swarm in a background task and returns a [`Node`]
+//! handle. The task stops when the last handle is dropped.
 
-use crate::config::AlterNetConfig;
-use crate::content::FsBlockStore;
+use crate::config::{Config, Privacy};
+use crate::crypto::{SecretKey, x25519_public};
 use crate::error::{AlterNetError, Result};
-use crate::exchange::{ExchangeRequest, ExchangeResponse};
-use crate::publish::{
-    deserialize_provider_announcement, provider_sig_dht_key, serialize_provider_announcement,
-    sign_provider_announcement, verify_provider_announcement,
+use crate::exchange::{
+    EXCHANGE_PROTOCOL, ExitRequest, ExitResponse, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, Request,
+    Response, Wire, cover_request,
 };
-use crate::types::Cid;
+use crate::identity::{self, Author};
+use crate::onion::{self, OnionPacket, Peeled, Relay};
+use crate::record::{RecordKind, RelayKey, SignedRecord, dht_key, newest};
+use crate::socks5::{Socks5Config, Socks5Transport};
+use crate::util::random_below;
+use async_trait::async_trait;
+use futures::{FutureExt, StreamExt};
+use libp2p::core::muxing::StreamMuxerBox;
+use libp2p::core::transport::{Boxed, ListenerId, OrTransport};
+use libp2p::core::upgrade::Version;
+use libp2p::core::{ConnectedPoint, Transport};
+use libp2p::identity::Keypair;
+use libp2p::kad::store::RecordStore;
+use libp2p::multiaddr::Protocol;
+use libp2p::swarm::behaviour::toggle::Toggle;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{
-    PeerId, StreamProtocol, Swarm, SwarmBuilder,
-    core::Transport as _,
-    dcutr, identify, kad, mdns, noise, relay, request_response,
-    swarm::{NetworkBehaviour, SwarmEvent},
-    tcp, yamux,
+    Multiaddr, PeerId, StreamProtocol, Swarm, dcutr, dns, identify, kad, mdns, noise, quic, relay,
+    request_response as rr, tcp, upnp, yamux,
 };
-use std::collections::HashMap;
+use rand::seq::SliceRandom;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
-// ═══════════════════════════════════════════════
-// AlterNet Behaviour
-// ═══════════════════════════════════════════════
+const KAD_PROTOCOL: &str = "/alternet/kad/2.0.0";
+const IDENTIFY_PROTOCOL: &str = "/alternet/2.0.0";
+const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Slower networks need more patience.
+const TOR_FACTOR: u32 = 4;
+/// Requests served at the same time, in total and per peer.
+const MAX_SERVING: usize = 128;
+const MAX_SERVING_PER_PEER: usize = 16;
+/// A lookup stops once it has this many results.
+const ENOUGH_PROVIDERS: usize = 16;
+const ENOUGH_RECORDS: usize = 5;
+/// Relays a node behind a router keeps a reservation with.
+const MAX_RESERVATIONS: usize = 2;
+const RELAY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// AlterNet libp2p behaviour bileşimi.
-///
-/// Gossipsub yok (AlterNet'te topic-based broadcast gerekmez).
-/// Kademlia: DHT provider records + key-value.
-/// mDNS: yerel ağda sıfır yapılandırma keşif.
-/// request-response: AlterExchange blok transferi.
+/// Label of the provider list naming all nodes that relay onion packets.
+fn relays_key() -> [u8; 32] {
+    dht_key(&"onion relays")
+}
+
+/// Answers requests from other nodes.
+#[async_trait]
+pub trait RequestHandler: Send + Sync + 'static {
+    async fn handle(&self, request: Request) -> Response;
+}
+
 #[derive(NetworkBehaviour)]
-pub struct AlterNetBehaviour {
-    pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
-    pub mdns: mdns::tokio::Behaviour,
-    pub identify: identify::Behaviour,
-    pub request_response:
-        request_response::cbor::Behaviour<ExchangeRequest, ExchangeResponse>,
-    pub relay_server: relay::Behaviour,
-    pub relay_client: relay::client::Behaviour,
-    pub dcutr: dcutr::Behaviour,
+struct Behaviour {
+    // First, so that refused connections never reach the others.
+    limits: libp2p_connection_limits::Behaviour,
+    kad: kad::Behaviour<kad::store::MemoryStore>,
+    identify: identify::Behaviour,
+    exchange: rr::cbor::Behaviour<Wire, Wire>,
+    relay_client: relay::client::Behaviour,
+    relay_server: Toggle<relay::Behaviour>,
+    dcutr: Toggle<dcutr::Behaviour>,
+    mdns: Toggle<mdns::tokio::Behaviour>,
+    upnp: Toggle<upnp::tokio::Behaviour>,
 }
 
-// ═══════════════════════════════════════════════
-// Node Commands & Handle
-// ═══════════════════════════════════════════════
+type Reply<T> = oneshot::Sender<Result<T>>;
 
-type ReplyOnce<T> = oneshot::Sender<Result<T>>;
-
-enum NodeCommand {
-    ListenOn(libp2p::Multiaddr, ReplyOnce<libp2p::Multiaddr>),
-    DialAddr(libp2p::Multiaddr),
-    PutRecord {
-        key: kad::RecordKey,
-        value: Vec<u8>,
-        reply: ReplyOnce<()>,
-    },
-    GetRecord {
-        key: kad::RecordKey,
-        reply: ReplyOnce<Vec<u8>>,
-    },
-    StartProviding {
-        key: kad::RecordKey,
-        reply: ReplyOnce<()>,
-    },
-    GetProviders {
-        key: kad::RecordKey,
-        reply: ReplyOnce<Vec<PeerId>>,
-    },
-    SendBlockRequest {
-        peer: PeerId,
-        request: ExchangeRequest,
-        reply: ReplyOnce<ExchangeResponse>,
-    },
-    KnownPeers {
-        reply: ReplyOnce<Vec<PeerId>>,
-    },
+enum Command {
+    Listen(Multiaddr, Reply<Multiaddr>),
+    Dial(DialOpts, Reply<PeerId>),
+    PutRecord(Box<SignedRecord>, Reply<bool>),
+    GetRecords([u8; 32], Reply<Vec<SignedRecord>>),
+    Provide([u8; 32], Reply<()>),
+    StopProviding([u8; 32]),
+    FindProviders([u8; 32], Reply<Vec<PeerId>>),
+    FindPeer(PeerId, Reply<Vec<Multiaddr>>),
+    Send(PeerId, Wire, Reply<Wire>),
+    Answer(PeerId, rr::ResponseChannel<Wire>, Wire),
+    Status(oneshot::Sender<Status>),
 }
 
-/// AlterNet node'u için async handle.
-///
-/// Swarm'ı arkaplanda çalıştırır ve async DHT + blok değişimi sunar.
-///
-/// `privacy`: gizlilik seviyesi (Manifesto III/V). `request_block` bu seviyeye göre
-/// time-blind gecikme uygular ve istekleri 512B kovalarına padler.
-pub struct NodeHandle {
-    cmd_tx: mpsc::UnboundedSender<NodeCommand>,
-    local_peer_id: PeerId,
-    privacy: crate::routing::PrivacyConfig,
-    x25519_pubkey: [u8; 32],
-    /// Provider duyurularını imzalamak için bu node'un kimlik anahtarı.
-    keypair: libp2p::identity::Keypair,
+/// Snapshot of the node's connectivity.
+#[derive(Debug, Clone, Default)]
+pub struct Status {
+    pub peers: Vec<(PeerId, Multiaddr)>,
+    pub listening: Vec<Multiaddr>,
+    /// Addresses under which others can reach this node.
+    pub external: Vec<Multiaddr>,
+    /// Addresses of current peers that can be dialed again later.
+    pub dialable: Vec<Multiaddr>,
+    pub dht_server: bool,
 }
 
-impl NodeHandle {
-    pub fn local_peer_id(&self) -> PeerId {
-        self.local_peer_id
+struct Shared {
+    commands: mpsc::Sender<Command>,
+    peer_id: PeerId,
+    privacy: Privacy,
+    onion_hops: usize,
+    relay_cache: tokio::sync::Mutex<Option<(Instant, Vec<Relay>)>>,
+    changes: watch::Receiver<u64>,
+}
+
+/// Handle to a running node. Cheap to clone.
+#[derive(Clone)]
+pub struct Node(Arc<Shared>);
+
+impl Node {
+    pub fn peer_id(&self) -> PeerId {
+        self.0.peer_id
     }
 
-    /// Aktif gizlilik yapılandırması.
-    pub fn privacy(&self) -> &crate::routing::PrivacyConfig {
-        &self.privacy
+    pub fn privacy(&self) -> Privacy {
+        self.0.privacy
     }
 
-    /// Bu node'un onion routing X25519 public key'i.
-    ///
-    /// Diğer node'lar bu anahtarı onion route inşasında relay katmanını
-    /// şifrelemek için kullanır (Manifesto V).
-    pub fn x25519_pubkey(&self) -> [u8; 32] {
-        self.x25519_pubkey
+    /// Changes whenever this node becomes reachable under other addresses.
+    pub fn address_changes(&self) -> watch::Receiver<u64> {
+        self.0.changes.clone()
     }
 
-    /// Bağlı/bilinen peer'ların anlık listesi (chaff hedefleme için).
-    pub async fn known_peers(&self) -> Result<Vec<PeerId>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::KnownPeers { reply: reply_tx })?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))?
+    async fn send(&self, command: Command) -> Result<()> {
+        self.0.commands.send(command).await.map_err(|_| stopped())
     }
 
-    /// Bir peer'a sahte (chaff) istek gönder — pasif gözlemci gerçek/sahte ayırt edemez.
-    /// Manifesto V: metadata sızdırılmaz. Yanıt yok sayılır.
-    pub async fn send_chaff(&self, peer: PeerId) -> Result<()> {
-        // Sahte CID'lerle HaveQuery — gerçek bir blok sorgusuyla aynı yapıda görünür.
-        let fake = crate::traffic::generate_chaff_payload();
-        let cid = Cid::from_data(&fake);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::SendBlockRequest {
-            peer,
-            request: ExchangeRequest::HaveQuery { cids: vec![cid] },
-            reply: reply_tx,
-        })?;
-        // Yanıtı bekle ama yok say (chaff'in amacı yalnızca trafik üretmek).
-        let _ = reply_rx.await;
-        Ok(())
+    async fn ask<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.send(make(tx)).await?;
+        rx.await.map_err(|_| stopped())?
     }
 
-    /// Verilen portta dinlemeye başla, gerçek adresi döndür.
-    pub async fn listen_on(&self, port: u16) -> Result<libp2p::Multiaddr> {
-        let addr: libp2p::Multiaddr = format!("/ip4/0.0.0.0/tcp/{port}")
-            .parse()
-            .map_err(|e| AlterNetError::Network(format!("geçersiz adres: {e}")))?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::ListenOn(addr, reply_tx))?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))?
+    /// Starts listening and returns the first bound address.
+    pub async fn listen(&self, addr: Multiaddr) -> Result<Multiaddr> {
+        self.ask(|tx| Command::Listen(addr, tx)).await
     }
 
-    /// Bir adrese bağlan (bootstrap veya bilinen peer).
-    pub fn dial(&self, addr: libp2p::Multiaddr) -> Result<()> {
-        self.send(NodeCommand::DialAddr(addr))
+    /// Connects to an address and returns the id of the node found there.
+    pub async fn dial(&self, addr: Multiaddr) -> Result<PeerId> {
+        self.ask(|tx| Command::Dial(addr.into(), tx)).await
     }
 
-    /// Manifest'i DHT'ye kaydet.
-    pub async fn put_manifest(&self, pubkey_hex: &str, manifest_bytes: Vec<u8>) -> Result<()> {
-        let key = crate::crypto::get_dht_manifest_key(pubkey_hex);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::PutRecord { key, value: manifest_bytes, reply: reply_tx })?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))?
+    pub async fn status(&self) -> Result<Status> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Command::Status(tx)).await?;
+        rx.await.map_err(|_| stopped())
     }
 
-    /// Manifest'i DHT'den al.
-    pub async fn get_manifest(&self, pubkey_hex: &str) -> Result<Vec<u8>> {
-        let key = crate::crypto::get_dht_manifest_key(pubkey_hex);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::GetRecord { key, reply: reply_tx })?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))?
+    /// Waits until at least one peer is connected.
+    pub async fn wait_connected(&self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.status().await?;
+            if status.peers.iter().any(|(p, _)| *p != self.peer_id()) {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
-    /// Rastgele string anahtarla DHT'ye kayıt yaz (petname, zone, etiket, relay-key için).
-    ///
-    /// Anahtar string'i SHA256 ile DHT RecordKey'e dönüştürülür (deterministik, çakışmasız).
-    pub async fn put_dht(&self, key_str: &str, value: Vec<u8>) -> Result<()> {
-        let key = dht_key_from_str(key_str);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::PutRecord { key, value, reply: reply_tx })?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))?
-    }
-
-    /// String anahtarla DHT'den kayıt oku.
-    pub async fn get_dht(&self, key_str: &str) -> Result<Vec<u8>> {
-        let key = dht_key_from_str(key_str);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::GetRecord { key, reply: reply_tx })?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))?
-    }
-
-    /// Bu node'un onion relay X25519 anahtarını DHT'ye duyur.
-    ///
-    /// Diğer node'lar `get_relay_key` ile bunu alıp bu node'u onion route'ta relay veya
-    /// hedef olarak kullanabilir (Manifesto V — çok-hop anonimlik için anahtar dağıtımı).
-    pub async fn announce_relay_key(&self) -> Result<()> {
-        let key = format!("/alternet/relaykey/{}", self.local_peer_id);
-        self.put_dht(&key, self.x25519_pubkey.to_vec()).await
-    }
-
-    /// Bir peer'ın onion relay X25519 anahtarını DHT'den al.
-    pub async fn get_relay_key(&self, peer: PeerId) -> Result<[u8; 32]> {
-        let key = format!("/alternet/relaykey/{peer}");
-        let bytes = self.get_dht(&key).await?;
-        bytes
-            .try_into()
-            .map_err(|_| AlterNetError::Network("geçersiz relay anahtarı (32 byte değil)".into()))
-    }
-
-    /// Blok CID'ini DHT'de duyur (provider record) ve imzalı duyuru kaydı yaz.
-    ///
-    /// Standart Kademlia `start_providing` çağrısının yanı sıra,
-    /// `provider_sig/<cid_hex>` anahtarına CBOR-serileştirilmiş
-    /// `SignedProviderAnnouncement` kaydı yazar. Fetcher'lar bu kaydı doğrular;
-    /// imza yoksa veya geçersizse sağlayıcı atlanır (DHT poisoning koruması).
-    pub async fn start_providing(&self, cid: &Cid) -> Result<()> {
-        let key = cid_to_dht_key(cid);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::StartProviding { key, reply: reply_tx })?;
-        reply_rx.await.map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))??;
-
-        // İmzalı duyuru kaydını ayrı DHT PUT olarak yaz.
-        let cid_hex = cid.to_hex();
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let ann = sign_provider_announcement(&self.keypair, &cid_hex, timestamp)?;
-        let ann_bytes = serialize_provider_announcement(&ann)?;
-        let sig_key = provider_sig_dht_key(&cid_hex);
-        self.put_dht(&sig_key, ann_bytes).await
-    }
-
-    /// CID'in sağlayıcılarını DHT'den bul ve imza doğrulaması yap.
-    ///
-    /// `provider_sig/<cid_hex>` kaydını alır ve her sağlayıcı için imzayı doğrular.
-    /// İmza kaydı yoksa veya doğrulama başarısız olursa uyarı loglar ve sağlayıcıları
-    /// döndürmeden önce listeyi filtreler.
-    ///
-    /// Not: Kademlia provider record'ları PeerId içerir; imza kaydı tüm
-    /// sağlayıcılar için ortak tek bir DHT value'da saklanır (yayıncı anahtarı ile).
-    /// İmza doğrulaması geçerse tüm bulunan sağlayıcılar güvenilir kabul edilir.
-    pub async fn get_providers(&self, cid: &Cid) -> Result<Vec<PeerId>> {
-        let key = cid_to_dht_key(cid);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::GetProviders { key, reply: reply_tx })?;
-        let providers = reply_rx
+    /// Stores a record in the DHT. Returns whether another node accepted it; if
+    /// not, it is only kept here until peers are found.
+    pub async fn put_record(&self, record: SignedRecord) -> Result<bool> {
+        self.ask(|tx| Command::PutRecord(Box::new(record), tx))
             .await
-            .map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))??;
+    }
 
-        // İmza kaydını DHT'den al ve doğrula.
-        let cid_hex = cid.to_hex();
-        let sig_key = provider_sig_dht_key(&cid_hex);
-        match self.get_dht(&sig_key).await {
-            Ok(bytes) => match deserialize_provider_announcement(&bytes) {
-                Ok(ann) => {
-                    if verify_provider_announcement(&ann) {
-                        Ok(providers)
-                    } else {
-                        tracing::warn!(
-                            cid = %cid_hex,
-                            "Provider duyurusu imza doğrulaması başarısız — sağlayıcılar atlanıyor"
-                        );
-                        Ok(Vec::new())
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        cid = %cid_hex,
-                        error = %e,
-                        "Provider duyurusu deserialize edilemedi — sağlayıcılar atlanıyor"
-                    );
-                    Ok(Vec::new())
-                }
-            },
-            Err(_) => {
-                // İmza kaydı yok (eski node veya henüz yayılmamış) — uyarı logla,
-                // sağlayıcıları yine de döndür (geriye uyumluluk).
-                tracing::warn!(
-                    cid = %cid_hex,
-                    "Provider imza kaydı bulunamadı — doğrulama atlanıyor (eski node?)"
-                );
-                Ok(providers)
-            }
+    /// Announces that this node offers what `key` stands for.
+    pub async fn provide(&self, key: [u8; 32]) -> Result<()> {
+        self.ask(|tx| Command::Provide(key, tx)).await
+    }
+
+    pub async fn stop_providing(&self, key: [u8; 32]) -> Result<()> {
+        self.send(Command::StopProviding(key)).await
+    }
+
+    /// Valid records stored under `key`, honouring the privacy level.
+    pub async fn get_records(&self, key: [u8; 32]) -> Result<Vec<SignedRecord>> {
+        if self.0.privacy != Privacy::Onion {
+            return self.get_records_direct(key).await;
+        }
+        match self.through_onion(ExitRequest::GetRecords(key)).await? {
+            // The exit relay is not trusted, so everything is checked again here.
+            ExitResponse::Records(records) => Ok(records
+                .into_iter()
+                .filter(|r| r.key() == key && r.verify().is_ok())
+                .collect()),
+            _ => Err(AlterNetError::Network(
+                "the relay could not look this up".into(),
+            )),
         }
     }
 
-    /// Belirli bir peer'dan blok iste, CID doğrulamasını yap ve ham veriyi döndür.
-    ///
-    /// Manifesto III: Hash doğrulaması burada zorunludur — kütüphane seviyesinde garantidir.
-    /// Manifesto V: Gizlilik seviyesi `Padded+` ise time-blind gecikme uygulanır ve
-    /// istek 512B kovasına padlenir (trafik analizi karşıtı).
-    pub async fn request_block(&self, peer: PeerId, cid: &Cid) -> Result<Vec<u8>> {
-        // Time-blind gecikme: gerçek gönderim zamanını gizler (Manifesto V).
-        if self.privacy.level.at_least_padded() && self.privacy.time_blind_enabled {
-            let ms = crate::traffic::time_blind_delay_ms();
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-        }
-
-        // İstek dolgusu: Padded+ ise CBOR boyutunu 512B katına yuvarla.
-        let pad = if self.privacy.level.at_least_padded() {
-            let base = ExchangeRequest::WantBlock { cid: cid.clone(), pad: Vec::new() };
-            let mut buf = Vec::new();
-            ciborium::into_writer(&base, &mut buf).ok();
-            crate::traffic::random_pad(crate::traffic::pad_to_block_len(buf.len()))
-        } else {
-            Vec::new()
-        };
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(NodeCommand::SendBlockRequest {
-            peer,
-            request: ExchangeRequest::WantBlock { cid: cid.clone(), pad },
-            reply: reply_tx,
-        })?;
-        let response = reply_rx
-            .await
-            .map_err(|_| AlterNetError::Network("node yanıt vermedi".into()))??;
-        match response {
-            ExchangeResponse::Block { cid: resp_cid, data } => {
-                // DoS koruması: aşırı büyük blok reddedilir (Manifesto V).
-                if data.len() > crate::types::MAX_BLOCK_SIZE {
-                    return Err(AlterNetError::Network(format!(
-                        "blok boyutu sınırı aşıldı: {} > {}",
-                        data.len(),
-                        crate::types::MAX_BLOCK_SIZE
-                    )));
-                }
-                if !resp_cid.verify(&data) {
-                    return Err(AlterNetError::HashMismatch {
-                        expected: cid.to_hex(),
-                        computed: Cid::from_data(&data).to_hex(),
-                    });
-                }
-                Ok(data)
-            }
-            ExchangeResponse::DontHave { .. } => {
-                Err(AlterNetError::BlockNotFound { cid: cid.to_hex() })
-            }
-            _ => Err(AlterNetError::Network("beklenmeyen yanıt tipi".into())),
-        }
+    async fn get_records_direct(&self, key: [u8; 32]) -> Result<Vec<SignedRecord>> {
+        self.ask(|tx| Command::GetRecords(key, tx)).await
     }
 
-    /// Onion sarılı blok isteği gönder.
-    ///
-    /// `OnionBlockRequest.packet` Sphinx ile şifrelenmiş, `first_hop` ilk relay'e gönderilir.
-    /// İlk hop paketi soyar, sonraki hop'a ya da doğrudan hedef peer'a iletir.
-    ///
-    /// Manifesto V: Gönderenin kimliği onion katmanları tarafından gizlenir.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error because onion reply encryption is not yet implemented in v0.1.0.
-    /// The ephemeral reply pubkey required to encrypt return packets is unset, which would
-    /// cause replies to be sent unencrypted or fail silently. Use `Privacy::Padded` or
-    /// `Privacy::Clear` until v0.2.0 ships full onion reply support.
-    pub async fn request_block_onion(
+    /// Newest valid record of a kind, or `None`.
+    pub async fn latest_record(
         &self,
-        _req: crate::routing::OnionBlockRequest,
-    ) -> Result<Vec<u8>> {
-        // Onion reply encryption not yet implemented — use Privacy::Padded or Privacy::Clear.
-        // The reply_pubkey field (needed to encrypt return packets back through the circuit)
-        // has no value yet. Sending with an empty reply_pubkey would either produce
-        // unencrypted onion replies or cause relay nodes to reject/drop the response.
-        // Failing loudly here prevents silent data leakage or hard-to-diagnose timeouts.
-        Err(AlterNetError::Network(
-            "Onion reply encryption not yet implemented — use Privacy::Padded or Privacy::Clear"
-                .into(),
-        ))
+        kind: RecordKind,
+        author: &Author,
+        topic: &str,
+    ) -> Result<Option<SignedRecord>> {
+        let key = SignedRecord::key_for(kind, author, topic);
+        Ok(newest(self.get_records(key).await?))
     }
 
-    fn send(&self, cmd: NodeCommand) -> Result<()> {
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|_| AlterNetError::Network("node kapatılmış".into()))
+    /// Nodes that announced `key`, honouring the privacy level. Never contains
+    /// this node.
+    pub async fn find_providers(&self, key: [u8; 32]) -> Result<Vec<PeerId>> {
+        if self.0.privacy != Privacy::Onion {
+            return self.find_providers_direct(key).await;
+        }
+        match self.through_onion(ExitRequest::FindProviders(key)).await? {
+            ExitResponse::Providers(peers) => Ok(peers
+                .iter()
+                .take(ENOUGH_PROVIDERS)
+                .filter_map(|p| PeerId::from_bytes(p).ok())
+                .filter(|p| *p != self.peer_id())
+                .collect()),
+            _ => Err(AlterNetError::Network(
+                "the relay could not look this up".into(),
+            )),
+        }
     }
-}
 
-fn cid_to_dht_key(cid: &Cid) -> kad::RecordKey {
-    kad::RecordKey::new(&cid.0)
-}
+    async fn find_providers_direct(&self, key: [u8; 32]) -> Result<Vec<PeerId>> {
+        let mut providers = self.ask(|tx| Command::FindProviders(key, tx)).await?;
+        providers.retain(|p| *p != self.peer_id());
+        providers.shuffle(&mut rand::rng());
+        Ok(providers)
+    }
 
-/// Rastgele string anahtarı deterministik DHT RecordKey'e dönüştür (BLAKE3).
-fn dht_key_from_str(key_str: &str) -> kad::RecordKey {
-    kad::RecordKey::new(&blake3::hash(key_str.as_bytes()).as_bytes())
-}
+    /// Sends a request to `peer`, honouring the privacy level.
+    pub async fn request(&self, peer: PeerId, request: Request) -> Result<Response> {
+        match self.0.privacy {
+            Privacy::Clear | Privacy::Tor => self.request_direct(peer, &request).await,
+            Privacy::Padded => {
+                tokio::time::sleep(Duration::from_millis(random_below(50))).await;
+                self.request_direct(peer, &request).await
+            }
+            Privacy::Onion => {
+                match self
+                    .through_onion(ExitRequest::exchange(&peer, request))
+                    .await?
+                {
+                    ExitResponse::Exchange(response) => Ok(response),
+                    _ => Err(AlterNetError::Network(
+                        "the relay could not reach the peer".into(),
+                    )),
+                }
+            }
+        }
+    }
 
-// ═══════════════════════════════════════════════
-// Swarm Kurulumu
-// ═══════════════════════════════════════════════
+    async fn request_direct(&self, peer: PeerId, request: &Request) -> Result<Response> {
+        let wire = Wire::pack(request)?;
+        let answer = match self.ask(|tx| Command::Send(peer, wire.clone(), tx)).await {
+            Ok(answer) => answer,
+            // The peer may have moved: look up its current addresses once.
+            Err(first) => {
+                if !self.reconnect(peer).await {
+                    return Err(first);
+                }
+                self.ask(|tx| Command::Send(peer, wire, tx)).await?
+            }
+        };
+        answer.unpack()
+    }
 
-/// AlterNet node'unu başlat ve `NodeHandle` döndür.
-///
-/// Swarm arkaplanda çalışır. `block_store` gelen blok isteklerini karşılar.
-pub async fn spawn_node(
-    keypair: libp2p::identity::Keypair,
-    config: AlterNetConfig,
-    block_store: Arc<FsBlockStore>,
-) -> Result<NodeHandle> {
-    inner_spawn(keypair, config, block_store)
-        .await
-        .map_err(|e| AlterNetError::Network(e.to_string()))
-}
+    async fn reconnect(&self, peer: PeerId) -> bool {
+        let Ok(addresses) = self.ask(|tx| Command::FindPeer(peer, tx)).await else {
+            return false;
+        };
+        if addresses.is_empty() {
+            return false;
+        }
+        let opts = DialOpts::peer_id(peer)
+            .condition(PeerCondition::Disconnected)
+            .addresses(addresses)
+            .build();
+        self.ask(|tx| Command::Dial(opts, tx)).await.is_ok()
+    }
 
-async fn inner_spawn(
-    keypair: libp2p::identity::Keypair,
-    config: AlterNetConfig,
-    block_store: Arc<FsBlockStore>,
-) -> std::result::Result<NodeHandle, Box<dyn std::error::Error>> {
-    // Provider duyurularını imzalamak için keypair'i handle'a taşımadan önce klonla.
-    let signing_keypair = keypair.clone();
-    let local_peer_id = PeerId::from(keypair.public());
-
-    let mut kad_cfg = kad::Config::default();
-    kad_cfg.set_query_timeout(Duration::from_secs(5 * 60));
-    let kad_store = kad::store::MemoryStore::new(local_peer_id);
-    let mut kademlia = kad::Behaviour::with_config(local_peer_id, kad_store, kad_cfg);
-    // Her node server modunda: hem sorgular hem yanıt verir — Manifesto II
-    kademlia.set_mode(Some(kad::Mode::Server));
-
-    let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)?;
-
-    let identify = identify::Behaviour::new(identify::Config::new(
-        crate::types::PROTOCOL_VERSION.to_string(),
-        keypair.public(),
-    ));
-
-    let request_response = request_response::cbor::Behaviour::new(
-        [(
-            StreamProtocol::new(crate::types::EXCHANGE_PROTOCOL),
-            request_response::ProtocolSupport::Full,
-        )],
-        request_response::Config::default(),
-    );
-
-    let relay_server = relay::Behaviour::new(local_peer_id, relay::Config::default());
-    let (relay_transport, relay_client) = relay::client::new(local_peer_id);
-    let dcutr = dcutr::Behaviour::new(local_peer_id);
-
-    let behaviour = AlterNetBehaviour {
-        kademlia,
-        mdns,
-        identify,
-        request_response,
-        relay_server,
-        relay_client,
-        dcutr,
-    };
-
-    // Tor transport — yalnızca tor_enabled ise bootstrap edilir (Manifesto I: opsiyonel,
-    // dış bağımlılık kullanıcının bilinçli tercihi). Arti bootstrap maliyetlidir.
-    let tor_transport = if config.tor_enabled {
-        tracing::info!("Tor ağına bootstrap ediliyor (Arti)...");
-        let tor = libp2p_community_tor::TorTransport::bootstrapped()
+    /// Relays currently announced, without this node.
+    pub async fn relays(&self) -> Result<Vec<Relay>> {
+        let mut cache = self.0.relay_cache.lock().await;
+        if let Some((at, relays)) = &*cache
+            && at.elapsed() < RELAY_CACHE_TTL
+            && relays.len() >= self.0.onion_hops
+        {
+            return Ok(relays.clone());
+        }
+        let candidates = self.find_providers_direct(relays_key()).await?;
+        let lookups = candidates.into_iter().map(|peer| async move {
+            let author = Author::from_peer_id(&peer)?;
+            let key = SignedRecord::key_for(RecordKind::RelayKey, &author, "");
+            let record = newest(self.get_records_direct(key).await.ok()?)?;
+            let key = record.payload::<RelayKey>().ok()?.x25519;
+            Some(Relay { peer, key })
+        });
+        let relays: Vec<Relay> = futures::future::join_all(lookups)
             .await
-            .map_err(|e| format!("Tor bootstrap başarısız: {e:?}"))?
-            .with_address_conversion(libp2p_community_tor::AddressConversion::IpAndDns);
-        tracing::info!("Tor bootstrap tamamlandı.");
-        Some(tor)
+            .into_iter()
+            .flatten()
+            .collect();
+        *cache = Some((Instant::now(), relays.clone()));
+        Ok(relays)
+    }
+
+    async fn through_onion(&self, request: ExitRequest) -> Result<ExitResponse> {
+        let hops = self.0.onion_hops;
+        let mut last = None;
+        for _ in 0..3 {
+            let mut relays = self.relays().await?;
+            // The target must not also be a relay on the route.
+            if let ExitRequest::Exchange { peer, .. } = &request {
+                relays.retain(|r| r.peer.to_bytes() != *peer);
+            }
+            if relays.len() < hops {
+                return Err(AlterNetError::Network(format!(
+                    "onion mode needs {hops} relays but only {} are reachable; \
+                     nothing was sent directly",
+                    relays.len()
+                )));
+            }
+            relays.shuffle(&mut rand::rng());
+            relays.truncate(hops);
+            let (packet, keys) = onion::wrap(&relays, request.clone())?;
+            match self
+                .request_direct(relays[0].peer, &Request::Onion(packet))
+                .await
+            {
+                Ok(Response::Onion(reply)) => match onion::open_reply(&keys, &reply) {
+                    Ok(answer) => return Ok(answer),
+                    Err(e) => last = Some(e),
+                },
+                Ok(_) => {
+                    last = Some(AlterNetError::Network(
+                        "a relay on the route refused".into(),
+                    ));
+                }
+                Err(e) => last = Some(e),
+            }
+            // Drop the entry relay, it may be gone.
+            if let Some((_, cached)) = &mut *self.0.relay_cache.lock().await {
+                cached.retain(|r| r.peer != relays[0].peer);
+            }
+        }
+        Err(last.unwrap_or_else(|| AlterNetError::Network("onion route failed".into())))
+    }
+
+    /// Handles one layer of an onion packet on behalf of somebody else.
+    async fn relay_onion(&self, secret: &SecretKey, packet: OnionPacket) -> Result<Response> {
+        let (peeled, reply_key) = onion::peel(secret, &packet)?;
+        let reply = match peeled {
+            Peeled::Forward { peer, packet } => {
+                match self.request_direct(peer, &Request::Onion(packet)).await? {
+                    Response::Onion(reply) => onion::seal_reply(&reply_key, &reply)?,
+                    other => return Ok(other),
+                }
+            }
+            Peeled::Exit(request) => {
+                let answer = self.exit(request).await.unwrap_or(ExitResponse::Failed);
+                onion::seal_answer(&reply_key, &answer)?
+            }
+        };
+        Ok(Response::Onion(reply))
+    }
+
+    async fn exit(&self, request: ExitRequest) -> Result<ExitResponse> {
+        Ok(match request {
+            ExitRequest::Exchange { peer, request } => {
+                let peer = PeerId::from_bytes(&peer)
+                    .map_err(|_| AlterNetError::Decode("invalid peer id".into()))?;
+                if matches!(*request, Request::Onion(_)) || peer == self.peer_id() {
+                    return Err(AlterNetError::Network("refused".into()));
+                }
+                ExitResponse::Exchange(self.request_direct(peer, &request).await?)
+            }
+            ExitRequest::GetRecords(key) => {
+                ExitResponse::Records(self.get_records_direct(key).await?)
+            }
+            ExitRequest::FindProviders(key) => ExitResponse::Providers(
+                self.find_providers_direct(key)
+                    .await?
+                    .into_iter()
+                    .map(|p| p.to_bytes().into())
+                    .collect(),
+            ),
+        })
+    }
+}
+
+fn stopped() -> AlterNetError {
+    AlterNetError::Network("the node has stopped".into())
+}
+
+fn net_err(e: impl std::fmt::Display) -> AlterNetError {
+    AlterNetError::Network(e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Starting the node
+// ---------------------------------------------------------------------------
+
+type BoxedTransport = Boxed<(PeerId, StreamMuxerBox)>;
+
+fn secure<T>(transport: T, keypair: &Keypair) -> Result<BoxedTransport>
+where
+    T: Transport + Send + Unpin + 'static,
+    T::Output: futures::AsyncRead + futures::AsyncWrite + Send + Unpin + 'static,
+    T::Error: Send + Sync + 'static,
+    T::Dial: Send + 'static,
+    T::ListenerUpgrade: Send + 'static,
+{
+    Ok(transport
+        .upgrade(Version::V1Lazy)
+        .authenticate(noise::Config::new(keypair).map_err(net_err)?)
+        .multiplex(yamux::Config::default())
+        .timeout(Duration::from_secs(60))
+        .boxed())
+}
+
+fn either(a: BoxedTransport, b: BoxedTransport) -> BoxedTransport {
+    OrTransport::new(a, b)
+        .map(|either, _| either.into_inner())
+        .boxed()
+}
+
+/// Transport for the configured privacy level. In Tor mode the result can
+/// only dial through Tor; if Tor is unavailable this fails instead of falling back.
+async fn base_transport(keypair: &Keypair, config: &Config) -> Result<BoxedTransport> {
+    if config.privacy == Privacy::Tor {
+        let proxy = config.tor_proxy.trim();
+        if !proxy.is_empty() {
+            let socks = Socks5Config::socks5_from_setting(Some(proxy)).map_err(net_err)?;
+            crate::socks5::probe_proxy(&socks, Duration::from_secs(10))
+                .await
+                .map_err(|e| net_err(format!("{e}; refusing to connect without Tor")))?;
+            return secure(Socks5Transport::new(socks), keypair);
+        }
+        return embedded_tor(keypair, config);
+    }
+    let tcp = secure(
+        tcp::tokio::Transport::new(tcp::Config::default().nodelay(true)),
+        keypair,
+    )?;
+    let quic = quic::tokio::Transport::new(quic::Config::new(keypair))
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)))
+        .boxed();
+    let direct = either(quic, tcp);
+    Ok(dns::tokio::Transport::system(direct)
+        .map_err(net_err)?
+        .boxed())
+}
+
+#[cfg(feature = "embedded-tor")]
+fn embedded_tor(keypair: &Keypair, config: &Config) -> Result<BoxedTransport> {
+    let dir = config.data_dir.join("tor");
+    let tor = libp2p_community_tor::TorTransport::from_directories(
+        &dir.join("state"),
+        &dir.join("cache"),
+        // IP addresses are dialed through Tor as well, never directly.
+        libp2p_community_tor::AddressConversion::IpAndDns,
+    )
+    .map_err(|e| net_err(format!("Tor could not start: {e}")))?;
+    secure(tor, keypair)
+}
+
+#[cfg(not(feature = "embedded-tor"))]
+fn embedded_tor(_: &Keypair, _: &Config) -> Result<BoxedTransport> {
+    Err(net_err(
+        "this build has no embedded Tor client; set `tor_proxy` to a running Tor daemon",
+    ))
+}
+
+/// Starts the node, begins listening and dials the bootstrap nodes.
+pub async fn spawn(
+    keypair: Keypair,
+    config: &Config,
+    handler: Arc<dyn RequestHandler>,
+) -> Result<Node> {
+    let peer_id = keypair.public().to_peer_id();
+    let hidden = config.privacy == Privacy::Tor;
+    let patience = if hidden { TOR_FACTOR } else { 1 };
+    let relay_enabled = config.relay == Some(true) && !hidden;
+
+    let mut kad_config = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL));
+    kad_config
+        .set_query_timeout(QUERY_TIMEOUT * patience)
+        // Nothing is stored before this node has verified it.
+        .set_record_filtering(kad::StoreInserts::FilterBoth)
+        .set_max_packet_size(64 * 1024)
+        .set_record_ttl(Some(Duration::from_secs(48 * 3600)))
+        .set_provider_record_ttl(Some(Duration::from_secs(48 * 3600)))
+        .set_provider_publication_interval(Some(Duration::from_secs(12 * 3600)));
+    let store = kad::store::MemoryStore::with_config(
+        peer_id,
+        kad::store::MemoryStoreConfig {
+            max_records: 16 * 1024,
+            max_value_bytes: crate::record::MAX_RECORD_SIZE,
+            max_provided_keys: 16 * 1024,
+            ..Default::default()
+        },
+    );
+    let mut kademlia = kad::Behaviour::with_config(peer_id, store, kad_config);
+    // Without configured entry points this is a local network, where every node
+    // has to help. Otherwise nodes behind a router stay clients until they
+    // turn out to be reachable.
+    let dht_server = !hidden && config.dht_server.unwrap_or(config.bootstrap.is_empty());
+    kademlia.set_mode(Some(if dht_server {
+        kad::Mode::Server
+    } else {
+        kad::Mode::Client
+    }));
+
+    let codec = rr::cbor::codec::Codec::default()
+        .set_request_size_maximum(MAX_REQUEST_SIZE)
+        .set_response_size_maximum(MAX_RESPONSE_SIZE);
+    let exchange = rr::Behaviour::with_codec(
+        codec,
+        [(
+            StreamProtocol::new(EXCHANGE_PROTOCOL),
+            rr::ProtocolSupport::Full,
+        )],
+        rr::Config::default()
+            .with_request_timeout(REQUEST_TIMEOUT * patience)
+            .with_max_concurrent_streams(256),
+    );
+    let limits = if relay_enabled {
+        (256, 1024)
+    } else {
+        (128, 256)
+    };
+    let limits = libp2p_connection_limits::ConnectionLimits::default()
+        .with_max_pending_incoming(Some(64))
+        .with_max_pending_outgoing(Some(64))
+        .with_max_established_incoming(Some(limits.0))
+        .with_max_established(Some(limits.1))
+        .with_max_established_per_peer(Some(4));
+    let mdns = if config.mdns && !hidden {
+        match mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id) {
+            Ok(mdns) => Some(mdns),
+            Err(e) => {
+                tracing::warn!("local discovery is unavailable: {e}");
+                None
+            }
+        }
     } else {
         None
     };
-
-    // İki kollu build: ikisi de aynı `Swarm<AlterNetBehaviour>` tipini üretir.
-    // Tor etkinse TCP+relay+Tor; değilse TCP+relay. Manifesto V: IP gizliliği opsiyonel.
-    let mut swarm = if let Some(tor) = tor_transport {
-        SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
-            .with_other_transport(|key| {
-                relay_transport
-                    .upgrade(libp2p::core::upgrade::Version::V1Lazy)
-                    .authenticate(noise::Config::new(key).unwrap())
-                    .multiplex(yamux::Config::default())
-            })?
-            .with_other_transport(|key| {
-                tor.upgrade(libp2p::core::upgrade::Version::V1Lazy)
-                    .authenticate(noise::Config::new(key).unwrap())
-                    .multiplex(yamux::Config::default())
-            })?
-            .with_behaviour(|_| behaviour)?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
-            .build()
-    } else {
-        SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
-            .with_other_transport(|key| {
-                relay_transport
-                    .upgrade(libp2p::core::upgrade::Version::V1Lazy)
-                    .authenticate(noise::Config::new(key).unwrap())
-                    .multiplex(yamux::Config::default())
-            })?
-            .with_behaviour(|_| behaviour)?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
-            .build()
+    let (relay_transport, relay_client) = relay::client::new(peer_id);
+    let behaviour = Behaviour {
+        limits: libp2p_connection_limits::Behaviour::new(limits),
+        kad: kademlia,
+        identify: identify::Behaviour::new(
+            identify::Config::new(IDENTIFY_PROTOCOL.into(), keypair.public())
+                .with_agent_version(format!("alternet/{}", env!("CARGO_PKG_VERSION")))
+                .with_hide_listen_addrs(hidden),
+        ),
+        exchange,
+        relay_client,
+        relay_server: relay_enabled
+            .then(|| relay::Behaviour::new(peer_id, relay::Config::default()))
+            .into(),
+        dcutr: (!hidden).then(|| dcutr::Behaviour::new(peer_id)).into(),
+        mdns: mdns.into(),
+        upnp: (config.upnp && !hidden)
+            .then(upnp::tokio::Behaviour::default)
+            .into(),
     };
-
-    // Bootstrap node'larına bağlan (opsiyonel — Manifesto I: otorite değil)
-    for addr_str in &config.bootstrap_addrs {
-        if let Ok(addr) = addr_str.parse::<libp2p::Multiaddr>() {
-            swarm.dial(addr).ok();
+    // Relay addresses first: the DNS transport must not resolve inside them.
+    let transport = either(
+        secure(relay_transport, &keypair)?,
+        base_transport(&keypair, config).await?,
+    );
+    let mut swarm = Swarm::new(
+        transport,
+        behaviour,
+        peer_id,
+        libp2p::swarm::Config::with_tokio_executor()
+            .with_idle_connection_timeout(Duration::from_secs(120)),
+    );
+    // In Tor mode announcing one would reveal the address Tor is meant to hide.
+    if !hidden {
+        for addr in config.external_addrs()? {
+            swarm.add_external_address(addr);
         }
     }
+    start_listening(&mut swarm, config, hidden)?;
+    let bootstrap = config.bootstrap_addrs()?;
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<NodeCommand>();
+    let (commands, inbox) = mpsc::channel(256);
+    let (changes_tx, changes) = watch::channel(0);
+    let node = Node(Arc::new(Shared {
+        commands,
+        peer_id,
+        privacy: config.privacy,
+        onion_hops: config.onion_hops,
+        relay_cache: tokio::sync::Mutex::new(None),
+        changes,
+    }));
+    let relay_secret = Arc::new(identity::relay_secret(&keypair)?);
+    let event_loop = EventLoop {
+        swarm,
+        node: Arc::downgrade(&node.0),
+        handler,
+        relay_secret: relay_enabled.then(|| relay_secret.clone()),
+        bootstrap,
+        auto_dht: config.dht_server.is_none() && !hidden,
+        serving: Arc::new(Semaphore::new(MAX_SERVING)),
+        serving_per_peer: HashMap::new(),
+        queries: HashMap::new(),
+        sent: HashMap::new(),
+        listens: HashMap::new(),
+        dials: HashMap::new(),
+        peers: HashMap::new(),
+        listen_addrs: HashMap::new(),
+        relays: HashMap::new(),
+        circuits: HashMap::new(),
+        changes: changes_tx,
+    };
+    tokio::spawn(event_loop.run(inbox));
 
-    // Kararlı X25519 anahtarı — onion relay'in katmanları soyabilmesi için (Manifesto V).
-    // Oturum boyunca sabit; pubkey route inşası için NodeHandle üzerinden açılır.
-    // Manifesto III/V: sır `Zeroizing` ile sarılır → loop bittiğinde bellekten silinir.
-    let x25519_secret = zeroize::Zeroizing::new(crate::crypto::generate_static_secret());
-    let x25519_pubkey = crate::crypto::get_public_key(&x25519_secret);
-    let privacy = config.privacy_config();
-
-    tokio::spawn(run_swarm_loop(swarm, cmd_rx, block_store, x25519_secret));
-
-    // Chaff task: Padded+ ve chaff_enabled ise periyodik sahte trafik üret (Manifesto V).
-    // Pasif gözlemci gerçek istekleri sahte olanlardan ayırt edemesin.
-    if privacy.chaff_enabled && privacy.level.at_least_padded() {
-        let chaff_tx = cmd_tx.clone();
-        tokio::spawn(run_chaff_loop(chaff_tx));
+    if relay_enabled {
+        let record = SignedRecord::create(
+            &keypair,
+            RecordKind::RelayKey,
+            "",
+            crate::util::now_secs(),
+            &RelayKey {
+                x25519: x25519_public(&relay_secret),
+            },
+        )?;
+        tokio::spawn(announce_relay(Arc::downgrade(&node.0), record));
     }
-
-    // GC task: PinStore kotalarını kontrol et (Faz 6 - Madde 19)
-    let gc_block_store = block_store.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3600)); // Her saat
-        loop {
-            interval.tick().await;
-            tracing::info!("Garbage collection timer triggered.");
-            // Not: FsBlockStore, kendi PinStore wrap'ine sahip olmalı.
-            // PinStore'u parametre olarak alabilmek için mimari gereği şimdilik root limitini 
-            // FsBlockStore üzerinde check edebiliriz.
-            if let Ok(total) = gc_block_store.total_size().await {
-                tracing::info!("Current block store size: {} bytes", total);
-            }
-        }
-    });
-
-    Ok(NodeHandle { cmd_tx, local_peer_id, privacy, x25519_pubkey, keypair: signing_keypair })
+    if matches!(config.privacy, Privacy::Padded) {
+        tokio::spawn(cover_traffic(Arc::downgrade(&node.0)));
+    }
+    Ok(node)
 }
 
-/// Periyodik chaff (sahte) trafik döngüsü.
-///
-/// Her ~15–45 sn'de bir bilinen bir peer'a sahte `HaveQuery` gönderir. İçerik rastgele
-/// olduğundan gerçek bir sorgudan ayırt edilemez; pasif gözlemci hangi anların gerçek
-/// istek taşıdığını bilemez. Manifesto V: metadata sızdırılmaz.
-async fn run_chaff_loop(cmd_tx: mpsc::UnboundedSender<NodeCommand>) {
-    use aes_gcm::aead::{OsRng, rand_core::RngCore};
-    loop {
-        // 15–45 sn arası rastgele aralık (sabit periyot da bir parmak izidir).
-        let jitter = 15_000 + (OsRng.next_u32() % 30_000) as u64;
-        tokio::time::sleep(Duration::from_millis(jitter)).await;
-
-        // Bilinen peer'ları al.
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if cmd_tx.send(NodeCommand::KnownPeers { reply: reply_tx }).is_err() {
-            break; // node kapandı
+fn start_listening(swarm: &mut Swarm<Behaviour>, config: &Config, hidden: bool) -> Result<()> {
+    if hidden {
+        // The embedded client can host an onion service; a SOCKS proxy cannot.
+        #[cfg(feature = "embedded-tor")]
+        if config.tor_proxy.trim().is_empty() {
+            let addr: Multiaddr = "/dns/local.onion/tcp/4001".parse().expect("valid address");
+            if let Err(e) = swarm.listen_on(addr) {
+                tracing::warn!("no onion service: {e}");
+            }
         }
-        let peers = match reply_rx.await {
-            Ok(Ok(p)) => p,
-            _ => continue,
+        return Ok(());
+    }
+    let port = config.port;
+    // IPv4 is required; IPv6 is missing on some systems.
+    for addr in [
+        format!("/ip4/0.0.0.0/tcp/{port}"),
+        format!("/ip4/0.0.0.0/udp/{port}/quic-v1"),
+    ] {
+        swarm
+            .listen_on(addr.parse().expect("valid address"))
+            .map_err(|e| net_err(format!("cannot listen on port {port}: {e}")))?;
+    }
+    for addr in [
+        format!("/ip6/::/tcp/{port}"),
+        format!("/ip6/::/udp/{port}/quic-v1"),
+    ] {
+        if let Err(e) = swarm.listen_on(addr.parse().expect("valid address")) {
+            tracing::debug!("not listening on {addr}: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn upgrade(node: &std::sync::Weak<Shared>) -> Option<Node> {
+    node.upgrade().map(Node)
+}
+
+async fn announce_relay(node: std::sync::Weak<Shared>, record: SignedRecord) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        tokio::time::sleep(wait).await;
+        let Some(node) = upgrade(&node) else { return };
+        let stored = node.put_record(record.clone()).await.unwrap_or(false);
+        let provided = node.provide(relays_key()).await.is_ok();
+        wait = if stored && provided {
+            Duration::from_secs(3600)
+        } else {
+            (wait * 2).min(Duration::from_secs(300))
         };
-        if peers.is_empty() {
+    }
+}
+
+/// Sends requests for random blocks at random times, so that an observer cannot
+/// tell from the traffic alone when something is really requested.
+async fn cover_traffic(node: std::sync::Weak<Shared>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(15_000 + random_below(30_000))).await;
+        let Some(node) = upgrade(&node) else { return };
+        let Ok(status) = node.status().await else {
+            return;
+        };
+        if status.peers.is_empty() {
             continue;
         }
+        let peer = status.peers[random_below(status.peers.len() as u64) as usize].0;
+        if let Ok(wire) = Wire::pack(&cover_request()) {
+            let _ = node.ask(|tx| Command::Send(peer, wire, tx)).await;
+        }
+    }
+}
 
-        // Rastgele bir peer seç, sahte CID ile HaveQuery yolla.
-        let idx = (OsRng.next_u32() as usize) % peers.len();
-        let fake = crate::traffic::generate_chaff_payload();
-        let cid = Cid::from_data(&fake);
-        let (reply_tx, _reply_rx) = oneshot::channel();
-        cmd_tx
-            .send(NodeCommand::SendBlockRequest {
-                peer: peers[idx],
-                request: ExchangeRequest::HaveQuery { cids: vec![cid] },
-                reply: reply_tx,
+// ---------------------------------------------------------------------------
+// Event loop
+// ---------------------------------------------------------------------------
+
+enum Query {
+    Put(Reply<bool>),
+    Get([u8; 32], Vec<SignedRecord>, Reply<Vec<SignedRecord>>),
+    Provide(Reply<()>),
+    Providers(HashSet<PeerId>, Reply<Vec<PeerId>>),
+    Peer(PeerId, Reply<Vec<Multiaddr>>),
+}
+
+struct PeerState {
+    address: Multiaddr,
+    /// Whether `address` was dialed by us, so it can be dialed again.
+    dialed: bool,
+    connections: u32,
+    listen_addrs: Vec<Multiaddr>,
+}
+
+struct EventLoop {
+    swarm: Swarm<Behaviour>,
+    node: std::sync::Weak<Shared>,
+    handler: Arc<dyn RequestHandler>,
+    /// Present when this node relays onion packets.
+    relay_secret: Option<Arc<SecretKey>>,
+    bootstrap: Vec<Multiaddr>,
+    auto_dht: bool,
+    serving: Arc<Semaphore>,
+    serving_per_peer: HashMap<PeerId, usize>,
+    queries: HashMap<kad::QueryId, Query>,
+    sent: HashMap<rr::OutboundRequestId, Reply<Wire>>,
+    listens: HashMap<ListenerId, Reply<Multiaddr>>,
+    dials: HashMap<libp2p::swarm::ConnectionId, Reply<PeerId>>,
+    peers: HashMap<PeerId, PeerState>,
+    listen_addrs: HashMap<ListenerId, Vec<Multiaddr>>,
+    /// Peers offering circuit relaying, with an address to reach them.
+    relays: HashMap<PeerId, Multiaddr>,
+    circuits: HashMap<ListenerId, PeerId>,
+    changes: watch::Sender<u64>,
+}
+
+impl EventLoop {
+    async fn run(mut self, mut inbox: mpsc::Receiver<Command>) {
+        self.dial_bootstrap();
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                command = inbox.recv() => match command {
+                    Some(command) => self.on_command(command),
+                    None => return,
+                },
+                event = self.swarm.select_next_some() => self.on_event(event),
+                _ = tick.tick() => {
+                    if self.peers.is_empty() {
+                        self.dial_bootstrap();
+                    }
+                    self.reserve_circuits();
+                }
+            }
+        }
+    }
+
+    fn dial_bootstrap(&mut self) {
+        for addr in self.bootstrap.clone() {
+            if let Err(e) = self.swarm.dial(addr.clone()) {
+                tracing::debug!("cannot dial {addr}: {e}");
+            }
+        }
+    }
+
+    fn on_command(&mut self, command: Command) {
+        let kad = &mut self.swarm.behaviour_mut().kad;
+        match command {
+            Command::Listen(addr, reply) => match self.swarm.listen_on(addr) {
+                Ok(id) => {
+                    self.listens.insert(id, reply);
+                }
+                Err(e) => drop(reply.send(Err(net_err(e)))),
+            },
+            Command::Dial(opts, reply) => {
+                let peer = opts.get_peer_id();
+                if let Some(peer) = peer.filter(|p| self.swarm.is_connected(p)) {
+                    let _ = reply.send(Ok(peer));
+                    return;
+                }
+                let id = opts.connection_id();
+                match self.swarm.dial(opts) {
+                    Ok(()) => {
+                        self.dials.insert(id, reply);
+                    }
+                    Err(e) => drop(reply.send(Err(net_err(e)))),
+                }
+            }
+            Command::PutRecord(record, reply) => {
+                let value = match record.to_bytes() {
+                    Ok(value) => value,
+                    Err(e) => return drop(reply.send(Err(e))),
+                };
+                let record = kad::Record::new(kad::RecordKey::new(&record.key()), value);
+                match kad.put_record(record, kad::Quorum::One) {
+                    Ok(id) => {
+                        self.queries.insert(id, Query::Put(reply));
+                    }
+                    Err(e) => drop(reply.send(Err(net_err(e)))),
+                }
+            }
+            Command::GetRecords(key, reply) => {
+                let id = kad.get_record(kad::RecordKey::new(&key));
+                self.queries.insert(id, Query::Get(key, Vec::new(), reply));
+            }
+            Command::Provide(key, reply) => match kad.start_providing(kad::RecordKey::new(&key)) {
+                Ok(id) => {
+                    self.queries.insert(id, Query::Provide(reply));
+                }
+                Err(e) => drop(reply.send(Err(net_err(e)))),
+            },
+            Command::StopProviding(key) => kad.stop_providing(&kad::RecordKey::new(&key)),
+            Command::FindProviders(key, reply) => {
+                let id = kad.get_providers(kad::RecordKey::new(&key));
+                self.queries
+                    .insert(id, Query::Providers(HashSet::new(), reply));
+            }
+            Command::FindPeer(peer, reply) => {
+                let id = kad.get_closest_peers(peer);
+                self.queries.insert(id, Query::Peer(peer, reply));
+            }
+            Command::Send(peer, wire, reply) => {
+                let id = self
+                    .swarm
+                    .behaviour_mut()
+                    .exchange
+                    .send_request(&peer, wire);
+                self.sent.insert(id, reply);
+            }
+            Command::Answer(peer, channel, wire) => {
+                if let Some(count) = self.serving_per_peer.get_mut(&peer) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.serving_per_peer.remove(&peer);
+                    }
+                }
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .exchange
+                    .send_response(channel, wire);
+            }
+            Command::Status(reply) => {
+                let _ = reply.send(Status {
+                    peers: self
+                        .peers
+                        .iter()
+                        .map(|(id, p)| (*id, p.address.clone()))
+                        .collect(),
+                    listening: self.swarm.listeners().cloned().collect(),
+                    external: self.swarm.external_addresses().cloned().collect(),
+                    dialable: self.dialable(),
+                    dht_server: self.swarm.behaviour().kad.mode() == kad::Mode::Server,
+                });
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: SwarmEvent<BehaviourEvent>) {
+        match event {
+            SwarmEvent::Behaviour(BehaviourEvent::Kad(event)) => self.on_kad(event),
+            SwarmEvent::Behaviour(BehaviourEvent::Exchange(event)) => self.on_exchange(event),
+            SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                peer_id,
+                info,
+                ..
+            })) => self.on_identified(peer_id, info),
+            SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(found))) => {
+                for (peer, addr) in found {
+                    let opts = DialOpts::peer_id(peer)
+                        .condition(PeerCondition::DisconnectedAndNotDialing)
+                        .addresses(vec![addr])
+                        .build();
+                    let _ = self.swarm.dial(opts);
+                }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Upnp(upnp::Event::NewExternalAddr {
+                external_addr,
+                ..
+            })) => {
+                tracing::info!("the router forwards {external_addr}");
+            }
+            SwarmEvent::NewListenAddr {
+                address,
+                listener_id,
+            } => {
+                tracing::info!("listening on {address}");
+                #[cfg(feature = "embedded-tor")]
+                if libp2p_community_tor::is_onion_multiaddr(&address) {
+                    self.swarm.add_external_address(address.clone());
+                }
+                self.listen_addrs
+                    .entry(listener_id)
+                    .or_default()
+                    .push(address.clone());
+                if let Some(reply) = self.listens.remove(&listener_id) {
+                    let _ = reply.send(Ok(address));
+                }
+            }
+            SwarmEvent::ListenerClosed {
+                listener_id,
+                reason,
+                ..
+            } => {
+                self.listen_addrs.remove(&listener_id);
+                if let Some(relay) = self.circuits.remove(&listener_id) {
+                    tracing::debug!("lost the reservation with relay {relay}");
+                    self.relays.remove(&relay);
+                    self.reserve_circuits();
+                }
+                if let Some(reply) = self.listens.remove(&listener_id) {
+                    let reason = reason
+                        .err()
+                        .map_or_else(|| "closed".into(), |e| e.to_string());
+                    let _ = reply.send(Err(net_err(reason)));
+                }
+            }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                endpoint,
+                ..
+            } => {
+                if let Some(reply) = self.dials.remove(&connection_id) {
+                    let _ = reply.send(Ok(peer_id));
+                }
+                if let ConnectedPoint::Listener { send_back_addr, .. } = &endpoint
+                    && !endpoint.is_relayed()
+                    && ip_of(send_back_addr).is_some_and(is_public_ip)
+                {
+                    // Somebody reached us from the internet without help.
+                    self.confirm_public_listeners();
+                }
+                let state = self.peers.entry(peer_id).or_insert_with(|| PeerState {
+                    address: endpoint.get_remote_address().clone(),
+                    dialed: false,
+                    connections: 0,
+                    listen_addrs: Vec::new(),
+                });
+                state.connections += 1;
+                // Prefer to remember an address that can be dialed again.
+                if endpoint.is_dialer() {
+                    state.address = endpoint.get_remote_address().clone();
+                    state.dialed = true;
+                }
+            }
+            SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                if let Some(state) = self.peers.get_mut(&peer_id) {
+                    state.connections -= 1;
+                    if state.connections == 0 {
+                        self.peers.remove(&peer_id);
+                    }
+                }
+            }
+            SwarmEvent::OutgoingConnectionError {
+                connection_id,
+                error,
+                ..
+            } => {
+                if let Some(reply) = self.dials.remove(&connection_id) {
+                    let _ = reply.send(Err(net_err(error)));
+                } else {
+                    tracing::debug!("connection failed: {error}");
+                }
+            }
+            SwarmEvent::ExternalAddrConfirmed { address } => {
+                tracing::info!("reachable at {address}");
+                if self.auto_dht && !is_relayed(&address) {
+                    self.swarm
+                        .behaviour_mut()
+                        .kad
+                        .set_mode(Some(kad::Mode::Server));
+                }
+                self.changes.send_modify(|n| *n += 1);
+            }
+            SwarmEvent::ExternalAddrExpired { .. } => self.changes.send_modify(|n| *n += 1),
+            _ => {}
+        }
+    }
+
+    /// One address per peer, with the peer id at the end.
+    fn dialable(&self) -> Vec<Multiaddr> {
+        self.peers
+            .iter()
+            .filter_map(|(peer, state)| {
+                let addr = if state.dialed {
+                    state.address.clone()
+                } else {
+                    state.listen_addrs.first()?.clone()
+                };
+                (!is_relayed(&addr)).then(|| addr.with_p2p(*peer).ok())?
             })
-            .ok();
-        // Yanıt yok sayılır — chaff'in amacı yalnızca trafik üretmek.
+            .collect()
     }
-}
 
-// ═══════════════════════════════════════════════
-// Swarm Event Loop
-// ═══════════════════════════════════════════════
-
-async fn run_swarm_loop(
-    mut swarm: Swarm<AlterNetBehaviour>,
-    mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
-    block_store: Arc<FsBlockStore>,
-    x25519_secret: zeroize::Zeroizing<[u8; 32]>,
-) {
-    let mut pending_get_record: HashMap<kad::QueryId, ReplyOnce<Vec<u8>>> = HashMap::new();
-    let mut pending_put_record: HashMap<kad::QueryId, ReplyOnce<()>> = HashMap::new();
-    let mut pending_start_providing: HashMap<kad::QueryId, ReplyOnce<()>> = HashMap::new();
-    let mut pending_get_providers: HashMap<kad::QueryId, (ReplyOnce<Vec<PeerId>>, Vec<PeerId>)> =
-        HashMap::new();
-    let mut pending_requests: HashMap<
-        request_response::OutboundRequestId,
-        ReplyOnce<ExchangeResponse>,
-    > = HashMap::new();
-    let mut pending_listen: HashMap<
-        libp2p::core::transport::ListenerId,
-        ReplyOnce<libp2p::Multiaddr>,
-    > = HashMap::new();
-    // Onion relay forwarding: ara hop'un gönderdiği outbound isteğin yanıtını
-    // gelen kanala geri iletmek için (Manifesto V: çok-hop anonimlik).
-    let mut pending_relay: HashMap<
-        request_response::OutboundRequestId,
-        request_response::ResponseChannel<ExchangeResponse>,
-    > = HashMap::new();
-
-    use libp2p::futures::StreamExt;
-
-    loop {
-        tokio::select! {
-            event = swarm.select_next_some() => {
-                process_event(
-                    event,
-                    &mut swarm,
-                    &block_store,
-                    &mut pending_get_record,
-                    &mut pending_put_record,
-                    &mut pending_start_providing,
-                    &mut pending_get_providers,
-                    &mut pending_requests,
-                    &mut pending_listen,
-                    &x25519_secret,
-                    &mut pending_relay,
-                );
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    None => break,  // NodeHandle dropped — loop'u bitir
-                    Some(cmd) => process_command(
-                        cmd,
-                        &mut swarm,
-                        &mut pending_get_record,
-                        &mut pending_put_record,
-                        &mut pending_start_providing,
-                        &mut pending_get_providers,
-                        &mut pending_requests,
-                        &mut pending_listen,
-                    ),
-                }
-            }
+    fn confirm_public_listeners(&mut self) {
+        let public: Vec<Multiaddr> = self
+            .swarm
+            .listeners()
+            .filter(|a| !is_relayed(a) && ip_of(a).is_some_and(is_public_ip))
+            .cloned()
+            .collect();
+        for addr in public {
+            self.swarm.add_external_address(addr);
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn process_event(
-    event: SwarmEvent<AlterNetBehaviourEvent>,
-    swarm: &mut Swarm<AlterNetBehaviour>,
-    block_store: &Arc<FsBlockStore>,
-    pending_get_record: &mut HashMap<kad::QueryId, ReplyOnce<Vec<u8>>>,
-    pending_put_record: &mut HashMap<kad::QueryId, ReplyOnce<()>>,
-    pending_start_providing: &mut HashMap<kad::QueryId, ReplyOnce<()>>,
-    pending_get_providers: &mut HashMap<kad::QueryId, (ReplyOnce<Vec<PeerId>>, Vec<PeerId>)>,
-    pending_requests: &mut HashMap<
-        request_response::OutboundRequestId,
-        ReplyOnce<ExchangeResponse>,
-    >,
-    pending_listen: &mut HashMap<
-        libp2p::core::transport::ListenerId,
-        ReplyOnce<libp2p::Multiaddr>,
-    >,
-    x25519_secret: &[u8; 32],
-    pending_relay: &mut HashMap<
-        request_response::OutboundRequestId,
-        request_response::ResponseChannel<ExchangeResponse>,
-    >,
-) {
-    match event {
-        SwarmEvent::NewListenAddr { address, listener_id } => {
-            tracing::info!("Dinleniyor: {}", address);
-            if let Some(reply) = pending_listen.remove(&listener_id) {
-                reply.send(Ok(address)).ok();
-            }
-        }
-
-        SwarmEvent::Behaviour(AlterNetBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
-            for (peer_id, addr) in list {
-                tracing::debug!("mDNS peer keşfedildi: {}", peer_id);
-                swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
-                swarm.behaviour_mut().kademlia.bootstrap().ok();
-            }
-        }
-
-        SwarmEvent::Behaviour(AlterNetBehaviourEvent::Identify(
-            identify::Event::Received { peer_id, info, .. },
-        )) => {
-            for addr in info.listen_addrs {
-                swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
-            }
-            // Bootstrap bir peer bulduğumuzda DHT'yi başlat
-            swarm.behaviour_mut().kademlia.bootstrap().ok();
-        }
-
-        SwarmEvent::Behaviour(AlterNetBehaviourEvent::Kademlia(
-            kad::Event::OutboundQueryProgressed { id, result, step, .. },
-        )) => {
-            process_kad_result(
-                id,
-                result,
-                step,
-                pending_get_record,
-                pending_put_record,
-                pending_start_providing,
-                pending_get_providers,
-            );
-        }
-
-        SwarmEvent::Behaviour(AlterNetBehaviourEvent::RequestResponse(rr_event)) => {
-            process_rr_event(
-                rr_event,
-                swarm,
-                block_store,
-                pending_requests,
-                x25519_secret,
-                pending_relay,
-            );
-        }
-
-        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-            tracing::debug!("Bağlandı: {}", peer_id);
-        }
-        SwarmEvent::ConnectionClosed { peer_id, .. } => {
-            tracing::debug!("Bağlantı kapandı: {}", peer_id);
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::collapsible_if, clippy::collapsible_match)]
-fn process_kad_result(
-    id: kad::QueryId,
-    result: kad::QueryResult,
-    step: kad::ProgressStep,
-    pending_get_record: &mut HashMap<kad::QueryId, ReplyOnce<Vec<u8>>>,
-    pending_put_record: &mut HashMap<kad::QueryId, ReplyOnce<()>>,
-    pending_start_providing: &mut HashMap<kad::QueryId, ReplyOnce<()>>,
-    pending_get_providers: &mut HashMap<kad::QueryId, (ReplyOnce<Vec<PeerId>>, Vec<PeerId>)>,
-) {
-    use kad::{GetProvidersOk, GetRecordOk, QueryResult};
-
-    match result {
-        QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(peer_record))) => {
-            if let Some(reply) = pending_get_record.remove(&id) {
-                reply.send(Ok(peer_record.record.value)).ok();
-            }
-        }
-        QueryResult::GetRecord(Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })) => {
-            if let Some(reply) = pending_get_record.remove(&id) {
-                reply
-                    .send(Err(AlterNetError::DhtQuery("kayıt bulunamadı".into())))
-                    .ok();
-            }
-        }
-        QueryResult::GetRecord(Err(e)) => {
-            if let Some(reply) = pending_get_record.remove(&id) {
-                reply
-                    .send(Err(AlterNetError::DhtQuery(format!("{e:?}"))))
-                    .ok();
-            }
-        }
-
-        QueryResult::PutRecord(Ok(_)) => {
-            if let Some(reply) = pending_put_record.remove(&id) {
-                reply.send(Ok(())).ok();
-            }
-        }
-        QueryResult::PutRecord(Err(e)) => {
-            if let Some(reply) = pending_put_record.remove(&id) {
-                // QuorumFailed: kayıt yerel store'a yazıldı ama henüz başka peer'a
-                // replike edilemedi (az peer'lı ağ). Bu YUMUŞAK bir durumdur — yayıncı
-                // çevrimiçi kaldığı sürece kayıt ona bağlanan peer'lara sunulur; peer'lar
-                // katıldıkça yayılır. Manifesto I/II: az node'lu ağ da çalışmalı.
-                match e {
-                    kad::PutRecordError::QuorumFailed { .. } => {
-                        tracing::warn!(
-                            "DHT put quorum sağlanamadı (yerel yazıldı, peer bekleniyor): {e:?}"
-                        );
-                        reply.send(Ok(())).ok();
-                    }
-                    _ => {
-                        reply
-                            .send(Err(AlterNetError::DhtQuery(format!("{e:?}"))))
-                            .ok();
-                    }
-                }
-            }
-        }
-
-        QueryResult::StartProviding(Ok(_)) => {
-            if let Some(reply) = pending_start_providing.remove(&id) {
-                reply.send(Ok(())).ok();
-            }
-        }
-        QueryResult::StartProviding(Err(e)) => {
-            if let Some(reply) = pending_start_providing.remove(&id) {
-                reply
-                    .send(Err(AlterNetError::DhtQuery(format!("{e:?}"))))
-                    .ok();
-            }
-        }
-
-        QueryResult::GetProviders(Ok(GetProvidersOk::FoundProviders { providers, .. })) => {
-            if let Some((_, collected)) = pending_get_providers.get_mut(&id) {
-                collected.extend(providers);
-            }
-            if step.last {
-                if let Some((reply, collected)) = pending_get_providers.remove(&id) {
-                    reply.send(Ok(collected)).ok();
-                }
-            }
-        }
-        QueryResult::GetProviders(Ok(GetProvidersOk::FinishedWithNoAdditionalRecord { .. })) => {
-            if step.last {
-                if let Some((reply, collected)) = pending_get_providers.remove(&id) {
-                    reply.send(Ok(collected)).ok();
-                }
-            }
-        }
-        QueryResult::GetProviders(Err(e)) => {
-            if let Some((reply, _)) = pending_get_providers.remove(&id) {
-                reply
-                    .send(Err(AlterNetError::DhtQuery(format!("{e:?}"))))
-                    .ok();
-            }
-        }
-
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_rr_event(
-    event: request_response::Event<ExchangeRequest, ExchangeResponse>,
-    swarm: &mut Swarm<AlterNetBehaviour>,
-    block_store: &Arc<FsBlockStore>,
-    pending_requests: &mut HashMap<
-        request_response::OutboundRequestId,
-        ReplyOnce<ExchangeResponse>,
-    >,
-    x25519_secret: &[u8; 32],
-    pending_relay: &mut HashMap<
-        request_response::OutboundRequestId,
-        request_response::ResponseChannel<ExchangeResponse>,
-    >,
-) {
-    use request_response::{Event as RrEvent, Message as RrMessage};
-
-    match event {
-        RrEvent::Message {
-            message: RrMessage::Request { request, channel, .. },
-            ..
-        } => {
-            // OnionForward, sonraki hop'a iletilebileceği için ayrı ele alınır
-            // (yanıt senkron değil — relay zinciri tamamlanınca geri gönderilir).
-            if let ExchangeRequest::OnionForward { packet, .. } = &request {
-                handle_onion_forward(packet, swarm, block_store, x25519_secret, channel, pending_relay);
-                return;
-            }
-
-            // Gelen blok isteği — yerel depodan yanıtla (senkron dosya I/O)
-            let response = match &request {
-                ExchangeRequest::WantBlock { cid, .. } => {
-                    let path = block_store.block_path(cid);
-                    match std::fs::read(&path) {
-                        Ok(data) => ExchangeResponse::Block { cid: cid.clone(), data },
-                        Err(_) => ExchangeResponse::DontHave { cid: cid.clone() },
-                    }
-                }
-                ExchangeRequest::HaveQuery { cids } => {
-                    let have: Vec<Cid> = cids
-                        .iter()
-                        .filter(|c| block_store.block_path(c).exists())
-                        .cloned()
-                        .collect();
-                    ExchangeResponse::HaveList { cids: have }
-                }
-                ExchangeRequest::WantManifest { .. } => ExchangeResponse::ManifestNotFound,
-                ExchangeRequest::WantBlocks { cids, .. } => {
-                    let blocks: Vec<(Cid, Vec<u8>)> = cids
-                        .iter()
-                        .filter_map(|c| {
-                            std::fs::read(block_store.block_path(c)).ok().map(|d| (c.clone(), d))
-                        })
-                        .collect();
-                    ExchangeResponse::Blocks { blocks }
-                }
-                ExchangeRequest::PoWHandshake { .. } => {
-                    ExchangeResponse::PoWHandshakeAck { accepted: false }
-                }
-                ExchangeRequest::OnionForward { .. } => unreachable!("yukarıda ele alındı"),
-            };
-            swarm
-                .behaviour_mut()
-                .request_response
-                .send_response(channel, response)
-                .ok();
-        }
-
-        RrEvent::Message {
-            message: RrMessage::Response { request_id, response },
-            ..
-        } => {
-            // Önce relay yanıtı mı kontrol et — varsa gelen kanala geri ilet.
-            if let Some(relay_channel) = pending_relay.remove(&request_id) {
-                swarm
+    fn on_identified(&mut self, peer: PeerId, info: identify::Info) {
+        // On the open internet only public addresses are useful, but a peer in
+        // the same network is reached under its private one.
+        let connected_locally = self
+            .peers
+            .get(&peer)
+            .and_then(|p| ip_of(&p.address))
+            .is_none_or(|ip| !is_public_ip(ip));
+        let addrs: Vec<Multiaddr> = info
+            .listen_addrs
+            .into_iter()
+            .take(16)
+            .filter(|a| connected_locally || is_relayed(a) || ip_of(a).is_none_or(is_public_ip))
+            .collect();
+        let dht = info.protocols.iter().any(|p| p.as_ref() == KAD_PROTOCOL);
+        if dht {
+            for addr in &addrs {
+                self.swarm
                     .behaviour_mut()
-                    .request_response
-                    .send_response(relay_channel, response)
-                    .ok();
-            } else if let Some(reply) = pending_requests.remove(&request_id) {
-                reply.send(Ok(response)).ok();
+                    .kad
+                    .add_address(&peer, addr.clone());
+            }
+            let _ = self.swarm.behaviour_mut().kad.bootstrap();
+        }
+        if info.protocols.contains(&relay::HOP_PROTOCOL_NAME) {
+            let dialed = self
+                .peers
+                .get(&peer)
+                .map(|p| p.address.clone())
+                .filter(|a| !is_relayed(a));
+            if let Some(addr) = dialed.or_else(|| addrs.first().cloned()) {
+                self.relays.insert(peer, addr);
+                self.reserve_circuits();
             }
         }
-
-        RrEvent::OutboundFailure { request_id, error, .. } => {
-            // Relay outbound başarısızsa gelen kanala DontHave ilet.
-            if let Some(relay_channel) = pending_relay.remove(&request_id) {
-                swarm
-                    .behaviour_mut()
-                    .request_response
-                    .send_response(
-                        relay_channel,
-                        ExchangeResponse::DontHave {
-                            cid: Cid::from_data(b"relay-upstream-failed"),
-                        },
-                    )
-                    .ok();
-            } else if let Some(reply) = pending_requests.remove(&request_id) {
-                reply
-                    .send(Err(AlterNetError::Network(format!("{error:?}"))))
-                    .ok();
-            }
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.listen_addrs = addrs;
         }
-
-        _ => {}
     }
-}
 
-/// Onion relay düğümü mantığı.
-///
-/// Paketi kendi kararlı X25519 anahtarımızla soyar:
-/// - `payload` varsa → bu **son hop**; iç isteği yerel depodan yanıtla.
-/// - `inner_packet` + `next_hop` varsa → bu **ara hop**; paketi sonraki hop'a ilet ve
-///   yanıt geldiğinde gelen kanala geri gönder (`pending_relay` ile eşle).
-///
-/// Manifesto V: Her relay yalnızca bir önceki ve sonraki hop'u bilir; tam zinciri görmez.
-fn handle_onion_forward(
-    packet: &crate::onion::OnionPacket,
-    swarm: &mut Swarm<AlterNetBehaviour>,
-    block_store: &Arc<FsBlockStore>,
-    x25519_secret: &[u8; 32],
-    channel: request_response::ResponseChannel<ExchangeResponse>,
-    pending_relay: &mut HashMap<
-        request_response::OutboundRequestId,
-        request_response::ResponseChannel<ExchangeResponse>,
-    >,
-) {
-    let layer = match crate::onion::peel_onion(x25519_secret, packet) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!("Onion peel hatası: {e}");
-            swarm
-                .behaviour_mut()
-                .request_response
-                .send_response(channel, ExchangeResponse::ManifestNotFound)
-                .ok();
+    /// Nodes behind a router stay reachable through up to two relays.
+    fn reserve_circuits(&mut self) {
+        let reachable = self.swarm.external_addresses().any(|a| !is_relayed(a));
+        if reachable || self.relay_secret.is_some() {
             return;
         }
-    };
-
-    // Son hop: payload gerçek isteği taşır.
-    if let Some(payload) = layer.payload {
-        let response = match ciborium::from_reader::<ExchangeRequest, _>(payload.as_slice()) {
-            Ok(ExchangeRequest::WantBlock { cid, .. }) => {
-                let path = block_store.block_path(&cid);
-                match std::fs::read(&path) {
-                    Ok(data) => ExchangeResponse::Block { cid: cid.clone(), data },
-                    Err(_) => ExchangeResponse::DontHave { cid },
+        let taken: HashSet<PeerId> = self.circuits.values().copied().collect();
+        let free: Vec<(PeerId, Multiaddr)> = self
+            .relays
+            .iter()
+            .filter(|(p, _)| !taken.contains(p) && self.swarm.is_connected(p))
+            .map(|(p, a)| (*p, a.clone()))
+            .take(MAX_RESERVATIONS.saturating_sub(taken.len()))
+            .collect();
+        for (relay, mut addr) in free {
+            while matches!(addr.iter().last(), Some(Protocol::P2p(_))) {
+                addr.pop();
+            }
+            let addr = addr.with(Protocol::P2p(relay)).with(Protocol::P2pCircuit);
+            match self.swarm.listen_on(addr) {
+                Ok(id) => {
+                    self.circuits.insert(id, relay);
                 }
-            }
-            _ => ExchangeResponse::ManifestNotFound,
-        };
-        swarm
-            .behaviour_mut()
-            .request_response
-            .send_response(channel, response)
-            .ok();
-        return;
-    }
-
-    // Ara hop: inner_packet'i sonraki hop'a ilet.
-    if let (Some(inner), Some(next_hop)) = (layer.inner_packet, layer.next_hop) {
-        match next_hop.parse::<PeerId>() {
-            Ok(next_peer) => {
-                let fwd = ExchangeRequest::OnionForward {
-                    packet: inner,
-                    reply_pubkey: Vec::new(),
-                };
-                let out_id = swarm
-                    .behaviour_mut()
-                    .request_response
-                    .send_request(&next_peer, fwd);
-                // Yanıt geldiğinde gelen kanala iletmek için eşle.
-                pending_relay.insert(out_id, channel);
-            }
-            Err(_) => {
-                swarm
-                    .behaviour_mut()
-                    .request_response
-                    .send_response(
-                        channel,
-                        ExchangeResponse::DontHave {
-                            cid: Cid::from_data(b"relay-bad-next-hop"),
-                        },
-                    )
-                    .ok();
+                Err(e) => tracing::debug!("no reservation with {relay}: {e}"),
             }
         }
-    } else {
-        // Ne payload ne de yönlendirilebilir iç paket → boş katman.
-        swarm
-            .behaviour_mut()
-            .request_response
-            .send_response(channel, ExchangeResponse::ManifestNotFound)
-            .ok();
+    }
+
+    fn on_kad(&mut self, event: kad::Event) {
+        match event {
+            kad::Event::InboundRequest { request } => match request {
+                kad::InboundRequest::PutRecord {
+                    record: Some(record),
+                    ..
+                } => self.store_record(record),
+                kad::InboundRequest::AddProvider {
+                    record: Some(mut record),
+                } => {
+                    // Peers without a public address announce none. In a local
+                    // network the addresses they told us directly are what others need.
+                    if record.addresses.is_empty()
+                        && let Some(state) = self.peers.get(&record.provider)
+                    {
+                        record.addresses = state.listen_addrs.clone();
+                    }
+                    record.addresses.truncate(8);
+                    if let Err(e) = self
+                        .swarm
+                        .behaviour_mut()
+                        .kad
+                        .store_mut()
+                        .add_provider(record)
+                    {
+                        tracing::debug!("provider record not stored: {e}");
+                    }
+                }
+                _ => {}
+            },
+            kad::Event::OutboundQueryProgressed {
+                id, result, step, ..
+            } => self.on_query(id, result, step.last),
+            _ => {}
+        }
+    }
+
+    /// Stores a record offered by another node if it is valid and not older than ours.
+    fn store_record(&mut self, record: kad::Record) {
+        let new = match SignedRecord::open_for_key(record.key.as_ref(), &record.value) {
+            Ok(new) => new,
+            Err(e) => {
+                tracing::debug!("refused a record: {e}");
+                return;
+            }
+        };
+        let store = self.swarm.behaviour_mut().kad.store_mut();
+        let outdated = store
+            .get(&record.key)
+            .and_then(|old| SignedRecord::from_bytes(&old.value).ok())
+            .is_some_and(|old| old != new && !new.supersedes(&old));
+        if outdated {
+            return;
+        }
+        if let Err(e) = store.put(record) {
+            tracing::debug!("record not stored: {e}");
+        }
+    }
+
+    fn on_query(&mut self, id: kad::QueryId, result: kad::QueryResult, last: bool) {
+        let mut enough = false;
+        if let Some(query) = self.queries.get_mut(&id) {
+            match (query, &result) {
+                (
+                    Query::Get(key, found, _),
+                    kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(r))),
+                ) => match SignedRecord::open_for_key(key, &r.record.value) {
+                    Ok(record) => {
+                        found.push(record);
+                        enough = found.len() >= ENOUGH_RECORDS;
+                    }
+                    Err(e) => tracing::debug!("ignoring an invalid record: {e}"),
+                },
+                (
+                    Query::Providers(found, _),
+                    kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
+                        providers,
+                        ..
+                    })),
+                ) => {
+                    for peer in providers {
+                        // Their addresses are only known while the query runs.
+                        if found.insert(*peer)
+                            && found.len() <= ENOUGH_PROVIDERS
+                            && peer != self.swarm.local_peer_id()
+                            && !self.swarm.is_connected(peer)
+                        {
+                            let opts = DialOpts::peer_id(*peer)
+                                .condition(PeerCondition::DisconnectedAndNotDialing)
+                                .build();
+                            let _ = self.swarm.dial(opts);
+                        }
+                    }
+                    enough = found.len() >= ENOUGH_PROVIDERS;
+                }
+                _ => {}
+            }
+        }
+        if enough && let Some(mut query) = self.swarm.behaviour_mut().kad.query_mut(&id) {
+            query.finish();
+        }
+        if !last && !enough {
+            return;
+        }
+        match self.queries.remove(&id) {
+            Some(Query::Put(reply)) => {
+                // Without peers the record is kept locally, which is not an error.
+                let stored = matches!(result, kad::QueryResult::PutRecord(Ok(_)));
+                let _ = reply.send(Ok(stored));
+            }
+            Some(Query::Get(_, found, reply)) => drop(reply.send(Ok(found))),
+            Some(Query::Provide(reply)) => drop(reply.send(Ok(()))),
+            Some(Query::Providers(found, reply)) => {
+                let _ = reply.send(Ok(found.into_iter().take(ENOUGH_PROVIDERS).collect()));
+            }
+            Some(Query::Peer(peer, reply)) => {
+                let peers = match result {
+                    kad::QueryResult::GetClosestPeers(Ok(ok)) => ok.peers,
+                    kad::QueryResult::GetClosestPeers(Err(
+                        kad::GetClosestPeersError::Timeout { peers, .. },
+                    )) => peers,
+                    _ => Vec::new(),
+                };
+                let addrs = peers
+                    .into_iter()
+                    .find(|p| p.peer_id == peer)
+                    .map(|p| p.addrs)
+                    .unwrap_or_default();
+                let _ = reply.send(Ok(addrs));
+            }
+            None => {}
+        }
+    }
+
+    fn on_exchange(&mut self, event: rr::Event<Wire, Wire>) {
+        match event {
+            rr::Event::Message {
+                peer,
+                message:
+                    rr::Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => self.serve(peer, request, channel),
+            rr::Event::Message {
+                message:
+                    rr::Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                if let Some(reply) = self.sent.remove(&request_id) {
+                    let _ = reply.send(Ok(response));
+                }
+            }
+            rr::Event::OutboundFailure {
+                request_id, error, ..
+            } => {
+                if let Some(reply) = self.sent.remove(&request_id) {
+                    let _ = reply.send(Err(net_err(error)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn serve(&mut self, peer: PeerId, wire: Wire, channel: rr::ResponseChannel<Wire>) {
+        let count = self.serving_per_peer.entry(peer).or_default();
+        *count += 1;
+        let permit = (*count <= MAX_SERVING_PER_PEER)
+            .then(|| self.serving.clone().try_acquire_owned().ok())
+            .flatten();
+        let Some(node) = upgrade(&self.node) else {
+            return;
+        };
+        let handler = self.handler.clone();
+        let secret = self.relay_secret.clone();
+        tokio::spawn(async move {
+            let response = respond(&node, handler, secret, wire, permit).await;
+            if let Ok(wire) = Wire::pack(&response) {
+                let _ = node.send(Command::Answer(peer, channel, wire)).await;
+            }
+        });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn process_command(
-    cmd: NodeCommand,
-    swarm: &mut Swarm<AlterNetBehaviour>,
-    pending_get_record: &mut HashMap<kad::QueryId, ReplyOnce<Vec<u8>>>,
-    pending_put_record: &mut HashMap<kad::QueryId, ReplyOnce<()>>,
-    pending_start_providing: &mut HashMap<kad::QueryId, ReplyOnce<()>>,
-    pending_get_providers: &mut HashMap<kad::QueryId, (ReplyOnce<Vec<PeerId>>, Vec<PeerId>)>,
-    pending_requests: &mut HashMap<
-        request_response::OutboundRequestId,
-        ReplyOnce<ExchangeResponse>,
-    >,
-    pending_listen: &mut HashMap<
-        libp2p::core::transport::ListenerId,
-        ReplyOnce<libp2p::Multiaddr>,
-    >,
-) {
-    match cmd {
-        NodeCommand::ListenOn(addr, reply) => match swarm.listen_on(addr) {
-            Ok(listener_id) => {
-                pending_listen.insert(listener_id, reply);
-            }
-            Err(e) => {
-                reply
-                    .send(Err(AlterNetError::Network(format!("{e:?}"))))
-                    .ok();
-            }
-        },
+async fn respond(
+    node: &Node,
+    handler: Arc<dyn RequestHandler>,
+    secret: Option<Arc<SecretKey>>,
+    wire: Wire,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Response {
+    let Some(_permit) = permit else {
+        return Response::Busy;
+    };
+    match (wire.unpack::<Request>(), secret) {
+        (Ok(Request::Onion(packet)), Some(secret)) => node
+            .relay_onion(&secret, packet)
+            // Boxed because relaying sends requests itself.
+            .boxed()
+            .await
+            .unwrap_or(Response::NotFound),
+        (Ok(Request::Onion(_)), None) | (Err(_), _) => Response::NotFound,
+        (Ok(request), _) => handler.handle(request).await,
+    }
+}
 
-        NodeCommand::DialAddr(addr) => {
-            swarm.dial(addr).ok();
+fn is_relayed(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| p == Protocol::P2pCircuit)
+}
+
+fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
+    addr.iter().find_map(|p| match p {
+        Protocol::Ip4(ip) => Some(ip.into()),
+        Protocol::Ip6(ip) => Some(ip.into()),
+        _ => None,
+    })
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                // Carrier-grade NAT, 100.64.0.0/10
+                || (a == 100 && b & 0xc0 == 64))
         }
-
-        NodeCommand::PutRecord { key, value, reply } => {
-            let record = kad::Record {
-                key,
-                value,
-                publisher: Some(*swarm.local_peer_id()),
-                expires: None,
-            };
-            match swarm
-                .behaviour_mut()
-                .kademlia
-                .put_record(record, kad::Quorum::One)
-            {
-                Ok(query_id) => {
-                    pending_put_record.insert(query_id, reply);
-                }
-                Err(e) => {
-                    reply
-                        .send(Err(AlterNetError::DhtQuery(format!("{e:?}"))))
-                        .ok();
-                }
-            }
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80)
         }
+    }
+}
 
-        NodeCommand::GetRecord { key, reply } => {
-            let query_id = swarm.behaviour_mut().kademlia.get_record(key);
-            pending_get_record.insert(query_id, reply);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        NodeCommand::StartProviding { key, reply } => {
-            match swarm.behaviour_mut().kademlia.start_providing(key) {
-                Ok(query_id) => {
-                    pending_start_providing.insert(query_id, reply);
-                }
-                Err(e) => {
-                    reply
-                        .send(Err(AlterNetError::DhtQuery(format!("{e:?}"))))
-                        .ok();
-                }
-            }
-        }
-
-        NodeCommand::GetProviders { key, reply } => {
-            let query_id = swarm.behaviour_mut().kademlia.get_providers(key);
-            pending_get_providers.insert(query_id, (reply, Vec::new()));
-        }
-
-        NodeCommand::SendBlockRequest { peer, request, reply } => {
-            let request_id = swarm
-                .behaviour_mut()
-                .request_response
-                .send_request(&peer, request);
-            pending_requests.insert(request_id, reply);
-        }
-
-        NodeCommand::KnownPeers { reply } => {
-            let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
-            reply.send(Ok(peers)).ok();
+    #[test]
+    fn public_ip_detection() {
+        for (ip, public) in [
+            ("8.8.8.8", true),
+            ("192.168.1.5", false),
+            ("100.64.3.1", false),
+            ("100.128.0.1", true),
+            ("127.0.0.1", false),
+            ("2001:4860:4860::8888", true),
+            ("fd00::1", false),
+            ("fe80::1", false),
+        ] {
+            assert_eq!(is_public_ip(ip.parse().unwrap()), public, "{ip}");
         }
     }
 }
