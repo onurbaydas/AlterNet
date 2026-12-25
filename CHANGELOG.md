@@ -1,24 +1,27 @@
 # Changelog
 
-All notable changes to AlterNet will be documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Security
-
-- Fixed: Browser CSP removed `unsafe-eval` and `unsafe-inline` from `script-src`
-- Fixed: Dockerfile binary name was `alternet-daemon`, corrected to `alternet-node`
-- Fixed: WASM host functions silently returned success; now trap with descriptive errors
-- Fixed: Onion routing sent packets with empty `reply_pubkey`; now returns error
-- Added: Ed25519 signed provider announcements for DHT poisoning resistance
+The first state of the project that builds and works; it will be released as 0.2.0. Nothing written by earlier code is compatible.
 
 ### Added
 
-- `BrowserStatusBar` component with fetch progress, error, offline states
-- `AddressBar` component for `alter://` URI navigation
-- Multi-node integration test (`cargo test -- --ignored two_node_publish_fetch`)
-- CI matrix expanded to ubuntu-22.04, windows-latest, macos-latest
-- `cargo audit` and `npm audit` in CI
+- Signed records as the only values stored in the DHT, bound to their author's address, with protection against older versions
+- `alternet` command line tool, `alternet-node` for servers, desktop browser with Turkish and English interface and an online demo
+- Encrypted sites, tags, petnames with a web of trust, subnames, discussion boards
+- WebAssembly apps with permissions, a computing budget and a memory limit
+- Onion routes over two to four relays with encrypted answers; Tor mode without fallback to direct connections
+- Links to and from AlterChat: contact of the author, sharing, opening `alter://` addresses
+- Tests that run several real nodes, fuzz targets, release, Docker and Pages workflows
+
+### Changed
+
+- Addresses are 56 characters with a version and a checksum
+- Only kept sites are served to others; visited ones are not
+- All documentation has been rewritten
+
+### Removed
+
+- Modules that were never connected to anything: governance, sharding, pluggable transports, traffic shaping
