@@ -1,34 +1,35 @@
 [package]
 name = "alternet-browser"
-version = "0.1.0"
-edition = "2024"
-description = "AlterNet Browser — sunucusuz, hesapsız, sansüre dayanıklı tarayıcı"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Desktop browser for AlterNet"
+publish = false
 
 [lib]
+# The suffix keeps the library and the program apart on Windows.
 name = "alternet_browser_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
-
-[[bin]]
-name = "alternet-browser"
-path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 alternet-core = { path = "../../alternet-core" }
-tauri = { version = "2" }
-tauri-plugin-dialog = "2"
-tauri-plugin-shell = "2"
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
-tokio = { version = "1.52.3", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-anyhow = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tempfile = "3"
-ciborium = "0.2"
-data-encoding = "2"
-libp2p = { version = "0.56.0", features = ["identify"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
+tokio = { version = "1.52.3", features = ["full"] }
+toml = "0.9"
+tracing = "0.1.44"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# One running instance: a link opened while the browser runs reaches it.
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }

@@ -1,79 +1,57 @@
-import { useEffect, useState } from "react";
-import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { useEffect, useState } from "react";
+import { useUi } from "../context";
+import type { AppState } from "../lib/api";
 
-interface UpdateInfo {
-  version: string;
-  body: string | null | undefined;
-}
+/** Looks once for a signed update. Stays quiet when offline or when no updater is configured. */
+export function UpdateChecker({ privacy }: { privacy: AppState["privacy"] }) {
+  const { t, toast } = useUi();
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
 
-export default function UpdateChecker() {
-  const [update, setUpdate] = useState<UpdateInfo | null>(null);
-  const [installing, setInstalling] = useState(false);
-
+  // The updater connects directly, which would reveal the IP address that
+  // onion and Tor mode are meant to hide.
+  const allowed = privacy === "clear" || privacy === "padded";
   useEffect(() => {
-    check()
-      .then((result) => {
-        if (result?.available) {
-          setUpdate({ version: result.version, body: result.body });
-        }
-      })
-      .catch(() => {
-        // Silently ignore update check failures — never interrupt the user
-      });
-  }, []);
+    if (allowed) check().then(setUpdate, () => undefined);
+  }, [allowed]);
 
-  if (!update) return null;
+  if (!update || !allowed) return null;
 
-  const handleUpdate = async () => {
-    if (installing) return;
-    setInstalling(true);
+  const install = async () => {
+    setBusy(true);
+    let total = 0;
+    let done = 0;
     try {
-      const result = await check();
-      if (result?.available) {
-        await result.downloadAndInstall();
-        await relaunch();
-      }
-    } catch {
-      // Silently ignore installation errors
-      setInstalling(false);
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") total = event.data.contentLength ?? 0;
+        if (event.event === "Progress") {
+          done += event.data.chunkLength;
+          if (total > 0) setProgress(Math.round((done / total) * 100));
+        }
+      });
+      await relaunch();
+    } catch (error) {
+      toast(`${t.update.failed}: ${String(error)}`);
+      setBusy(false);
     }
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        top: 0,
-        left: 0,
-        right: 0,
-        zIndex: 9999,
-        backgroundColor: "#1a73e8",
-        color: "#fff",
-        padding: "8px 16px",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        fontSize: "14px",
-      }}
-    >
-      <span>Update available: v{update.version}</span>
-      <button
-        onClick={handleUpdate}
-        disabled={installing}
-        style={{
-          backgroundColor: "#fff",
-          color: "#1a73e8",
-          border: "none",
-          borderRadius: "4px",
-          padding: "4px 12px",
-          cursor: installing ? "not-allowed" : "pointer",
-          fontWeight: 600,
-          fontSize: "13px",
-        }}
-      >
-        {installing ? "Installing..." : "Download & Restart"}
-      </button>
-    </div>
+    <aside className="update" role="status">
+      <strong>{t.update.available(update.version)}</strong>
+      <div className="row">
+        <button type="button" className="button primary" disabled={busy} onClick={install}>
+          {busy ? `${t.update.installing}${progress === null ? "" : ` ${progress}%`}` : t.update.install}
+        </button>
+        {!busy && (
+          <button type="button" className="button quiet" onClick={() => setUpdate(null)}>
+            {t.update.later}
+          </button>
+        )}
+      </div>
+    </aside>
   );
 }
