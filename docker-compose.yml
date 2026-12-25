@@ -1,21 +1,45 @@
-version: '3.8'
-
+# AlterNet node for a server. See bootstrap/README.md.
+#
+# The settings below can be put into a file named .env next to this one.
 services:
   alternet-node:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: alternet-node:latest
-    container_name: alternet-node
+    image: ghcr.io/onurbaydas/alternet-node:latest
+    # Used when the image is built locally instead of downloaded.
+    build: .
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
-      - "4001:4001"
-      - "4002:4002/udp"
+      - "4001:4001/tcp"
+      - "4001:4001/udp"
     volumes:
       - alternet-data:/var/lib/alternet
     environment:
-      - ALTERNET_DATA_DIR=/var/lib/alternet
-      - RUST_LOG=info
+      RUST_LOG: ${RUST_LOG:-info}
+      # Storage limit, for example 20GB. Empty: 5 % of the free space.
+      ALTERNET_QUOTA: ${ALTERNET_QUOTA:-}
+      # Public addresses, separated by commas. The node cannot see them from
+      # inside the container:
+      #   /ip4/203.0.113.5/tcp/4001,/ip4/203.0.113.5/udp/4001/quic-v1
+      ALTERNET_EXTERNAL_ADDRESSES: ${ALTERNET_EXTERNAL_ADDRESSES:-}
+      # Nodes contacted first, separated by commas.
+      ALTERNET_BOOTSTRAP: ${ALTERNET_BOOTSTRAP:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 256
+    ulimits:
+      nofile: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
 
 volumes:
   alternet-data:

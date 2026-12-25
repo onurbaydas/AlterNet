@@ -1,0 +1,51 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Give the ecosystem time to notice a compromised release.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "rust"]
+    groups:
+      # Patch and minor updates arrive as one pull request per week.
+      rust-minor:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: npm
+    directory: "/alternet-browser"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "javascript"]
+    groups:
+      # Listed first so @tauri-apps/* never ends up in npm-minor: those packages
+      # must move together with the Rust crates (scripts/check_tauri_versions.py).
+      tauri:
+        patterns: ["@tauri-apps/*"]
+      npm-minor:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    labels: ["dependencies", "ci"]
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    labels: ["dependencies", "docker"]
+    ignore:
+      # The image must match rust-toolchain.toml; change both together by hand.
+      - dependency-name: "rust"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]

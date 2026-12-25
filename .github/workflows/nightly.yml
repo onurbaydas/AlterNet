@@ -1,0 +1,82 @@
+name: Nightly
+
+# Builds main once a day, if it changed, and replaces the files of the
+# prerelease "nightly".
+
+on:
+  schedule:
+    - cron: "37 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare the prerelease
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - id: release
+        run: |
+          # The checksums are uploaded last: without them the previous run
+          # was not completed and is repeated.
+          current=$(gh api "repos/$GH_REPO/commits/nightly" -q .sha 2>/dev/null || true)
+          complete=$(gh release view nightly --json assets -q 'any(.assets[]; .name == "SHA256SUMS")' 2>/dev/null || true)
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$current" = "$GITHUB_SHA" ] && [ "$complete" = true ]; then
+            echo "No changes since the last build."
+            exit 0
+          fi
+          # Deleting the release first keeps old files from mixing with new ones.
+          gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
+          gh release create nightly --target "$GITHUB_SHA" --prerelease \
+            --title "AlterNet nightly (${GITHUB_SHA::7})" \
+            --notes "\`main\` dalının otomatik derlemesi; denenmemiştir. / Automatic, untested build of \`main\` ($GITHUB_SHA)."
+          id=$(gh release view nightly --json databaseId -q .databaseId)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: prepare
+    if: needs.prepare.outputs.release-id != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: nightly
+      release-id: ${{ needs.prepare.outputs.release-id }}
+      updater: false
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+
+  checksums:
+    name: Checksums
+    runs-on: ubuntu-22.04
+    needs: packages
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          mkdir assets && cd assets
+          gh release download nightly --pattern '*'
+          sha256sum -- * > ../SHA256SUMS
+          gh release upload nightly ../SHA256SUMS --clobber

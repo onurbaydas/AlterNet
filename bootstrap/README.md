@@ -1,197 +1,187 @@
-# AlterNet Seed Node
+# Running a public node
 
-A seed node (also called a bootstrap or relay node) is a long-running `alternet-node`
-instance with a stable public address. It serves two purposes:
+`alternet-node` is AlterNet without a user interface. On a server with a public
+address it helps others in three ways:
 
-1. **DHT routing** — answers Kademlia lookup requests so new peers can find others on
-   the network without knowing any prior contacts.
-2. **Content replication** — participates in the distributed storage layer, holding
-   replicated chunks so content remains available even when the original publisher is
-   offline.
+- it answers lookups, so new users can find their first contacts;
+- it relays connections and onion packets for users behind routers;
+- it keeps the sites online that you choose with `--pin`.
 
-Running a seed node is voluntary. You keep full control of your machine; the node
-carries no administrative authority over the network.
+It has no authority over the network. An operator sees the IP addresses of the
+nodes that connect and, for direct requests, what they ask for. See
+[THREAT_MODEL.md](../THREAT_MODEL.md).
 
----
+There are no public nodes run by the project. Everyone who should use yours has
+to add its address (see [below](#address-of-the-node)).
 
-## How to Run an AlterNet Seed Node
+## Requirements
 
-The `alternet-node` binary (built by `cargo build --release --package alternet-node`) is
-the only process you need to run. In seed mode it does not expose any user-facing UI —
-it connects to peers, joins the DHT, and serves routing and storage requests.
+- Linux on x86_64 or aarch64, with systemd or Docker
+- a public IP address
+- port **4001, TCP and UDP**, open in the firewall of the server *and* of the
+  provider (security group). TCP alone works, but loses QUIC.
 
-### Build from source
+With `ufw`: `sudo ufw allow 4001`. With `firewalld`:
+`sudo firewall-cmd --permanent --add-port=4001/tcp --add-port=4001/udp && sudo firewall-cmd --reload`.
 
-```bash
-git clone https://github.com/your-org/alternet
-cd alternet
-cargo build --release --package alternet-node
-sudo cp target/release/alternet-node /usr/local/bin/alternet-node
-```
+## Installing with systemd
 
-### Quick start (bare metal)
+From a release:
 
 ```bash
-ALTERNET_DATA_DIR=/var/lib/alternet RUST_LOG=info alternet-node
+curl -fsSLO https://raw.githubusercontent.com/onurbaydas/AlterNet/main/bootstrap/install.sh
+sudo bash install.sh
 ```
 
-On first run the node creates `$ALTERNET_DATA_DIR/identity` (persistent Ed25519 keypair)
-and prints its full multiaddr:
-
-```
-INFO  alternet_node: Listening on /ip4/0.0.0.0/tcp/4001/p2p/12D3KooWExampleXXXXXXXX
-INFO  alternet_node: Listening on /ip4/0.0.0.0/udp/4002/quic-v1/p2p/12D3KooWExampleXXXXXXXX
-```
-
----
-
-## Docker Compose
-
-The repository ships a `docker-compose.yml` in the project root that is ready to use:
+From source, as long as there is no release or for another architecture (needs
+[Rust](https://rustup.rs), a C compiler, CMake, Perl, pkg-config and the OpenSSL
+headers):
 
 ```bash
-# From the alternet-master directory
+sudo apt-get install -y build-essential cmake git libssl-dev perl pkg-config
+git clone https://github.com/onurbaydas/AlterNet
+sudo AlterNet/bootstrap/install.sh --from-source
+```
+
+The script checks the download against `SHA256SUMS`, installs
+`/usr/local/bin/alternet-node`, creates the user `alternet`, the configuration
+`/etc/alternet/config.toml` and the service `alternet-node`, and starts it.
+
+Many cloud servers do not see their own public address (1:1 NAT). Pass it on the
+first run, otherwise others cannot be relayed through the node:
+
+```bash
+sudo bash install.sh --external-ip 203.0.113.5
+```
+
+Useful commands:
+
+```bash
+systemctl status alternet-node
+journalctl -u alternet-node -f
+sudo systemctl restart alternet-node      # after changing the configuration
+```
+
+## Installing with Docker
+
+```bash
+git clone https://github.com/onurbaydas/AlterNet && cd AlterNet
+echo 'ALTERNET_EXTERNAL_ADDRESSES=/ip4/203.0.113.5/tcp/4001,/ip4/203.0.113.5/udp/4001/quic-v1' > .env
 docker compose up -d
 docker compose logs -f
 ```
 
-To rebuild after a source change:
+A container never sees the public address, so it always has to be given. Compose
+builds the image itself if it cannot download one. Published images are for
+x86_64.
 
-```bash
-docker compose build && docker compose up -d
-```
+## Configuration
 
-The compose file maps:
-- Port **4001/tcp** — libp2p TCP transport
-- Port **4002/udp** — libp2p QUIC transport
-- Volume **alternet-data** — persisted node identity and DHT state at `/var/lib/alternet`
+All settings are explained in [config.example.toml](config.example.toml).
+Environment variables override the file, options of the command line override
+both.
 
----
+| Variable | Setting |
+| --- | --- |
+| `ALTERNET_DATA_DIR` | directory for the identity and stored sites |
+| `ALTERNET_PORT` | `port` |
+| `ALTERNET_QUOTA` | `quota` |
+| `ALTERNET_BOOTSTRAP` | `bootstrap`, separated by commas |
+| `ALTERNET_EXTERNAL_ADDRESSES` | `external_addresses`, separated by commas |
+| `ALTERNET_PRIVACY` | `privacy` |
+| `ALTERNET_TOR_PROXY` | `tor_proxy` |
+| `ALTERNET_MDNS`, `ALTERNET_UPNP` | `mdns`, `upnp` |
+| `ALTERNET_RELAY` | `relay` |
+| `ALTERNET_DHT_SERVER` | `dht_server` |
+| `ALTERNET_PASSWORD_FILE` | file containing the password of the identity |
+| `RUST_LOG` | detail of the log: `error`, `warn`, `info`, `debug` |
 
-## systemd Setup
+### Keeping sites online
 
-The repository ships `alternet.service`. Install it with:
-
-```bash
-# Create a dedicated system user
-sudo useradd -r -s /usr/sbin/nologin -d /var/lib/alternet alternet
-sudo mkdir -p /var/lib/alternet
-sudo chown alternet:alternet /var/lib/alternet
-
-# Install the binary (if not already done)
-sudo cp target/release/alternet-node /usr/local/bin/alternet-node
-
-# Install and enable the service
-sudo cp alternet.service /etc/systemd/system/alternet.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now alternet
-sudo journalctl -u alternet -f
-```
-
-The bundled `alternet.service` already sets `User=alternet`, `Restart=on-failure`,
-and `LimitNOFILE=65535`. To add environment variables without editing the service file
-use a drop-in override:
-
-```bash
-sudo systemctl edit alternet
-```
-
-Add:
+`--pin` can be repeated. With systemd, run `sudo systemctl edit alternet-node`
+and enter:
 
 ```ini
 [Service]
-Environment=RUST_LOG=info
-Environment=ALTERNET_DATA_DIR=/var/lib/alternet
+ExecStart=
+ExecStart=/usr/local/bin/alternet-node --config /etc/alternet/config.toml --pin alter://<address>
 ```
 
----
+With Docker, add `command: ["--pin", "alter://<address>"]` to the service.
 
-## Node Configuration Options
+### Protecting the identity with a password
 
-| Variable | Default | Description |
-|---|---|---|
-| `ALTERNET_DATA_DIR` | `/var/lib/alternet` | Directory for the persistent identity keypair and DHT state |
-| `RUST_LOG` | `info` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) |
-| `ALTERNET_LISTEN_TCP` | `0.0.0.0:4001` | Bind address for the TCP transport |
-| `ALTERNET_LISTEN_QUIC` | `0.0.0.0:4002` | Bind address for the QUIC/UDP transport |
-| `ALTERNET_BOOTSTRAP` | _(compiled-in list)_ | Comma-separated multiaddrs to dial on startup; overrides the built-in seed list |
+The password has to be set before the first start; the identity is then created
+encrypted. This protects backups, not a server that somebody has broken into.
+With systemd, store the password in a file only root can read, then run
+`sudo systemctl edit alternet-node` and enter:
 
-**Port summary**
+```ini
+[Service]
+LoadCredential=password:/etc/alternet/password
+Environment=ALTERNET_PASSWORD_FILE=/run/credentials/alternet-node.service/password
+```
 
-| Port | Protocol | Purpose |
-|---|---|---|
-| 4001 | TCP | libp2p TCP transport (peer connections, Kademlia, relay) |
-| 4002 | UDP | libp2p QUIC transport (lower-latency peer connections) |
+`install.sh` starts the service at once. To encrypt the identity of a new node
+afterwards, stop the service, delete `/var/lib/alternet/identity.key` and start
+it again. The node then has a new address.
 
-Open both ports in your firewall and, if behind NAT, configure port forwarding for
-both TCP 4001 and UDP 4002.
+## Address of the node
 
----
+The log shows the id of the node after every start:
 
-## Submitting Your Node as a Community Bootstrap Node
+```text
+INFO node id 12D3KooW...
+```
 
-Community seed nodes are listed directly in the source so every client knows about them
-without any external coordination server. To add yours:
+Together with the public address it forms the addresses others need:
 
-1. Run the node with a fixed `ALTERNET_DATA_DIR` so the identity keypair stays stable.
-   The peer ID must not change between restarts.
-2. Keep the node online for at least 48 hours and confirm both ports are reachable from
-   the public internet:
-   ```bash
-   # From an external machine
-   nc -zv <YOUR_IP> 4001   # TCP
-   ```
-3. Note your full multiaddr from the startup log, for example:
-   ```
-   /ip4/1.2.3.4/tcp/4001/p2p/12D3KooW...
-   /ip4/1.2.3.4/udp/4002/quic-v1/p2p/12D3KooW...
-   ```
-4. Fork the repository and open a pull request that adds your multiaddrs to the
-   compiled-in bootstrap list (check `src/` or the node configuration module for the
-   relevant constant, analogous to `COMMUNITY_BOOTSTRAP_ADDRS` in the alterchat-core
-   crate).
-5. In the PR description include your multiaddrs, the hosting region/country, and your
-   expected uptime commitment.
+```text
+/ip4/<public address>/tcp/4001/p2p/<node id>
+/ip4/<public address>/udp/4001/quic-v1/p2p/<node id>
+```
 
-A maintainer will verify reachability before merging.
+Users add one of them to `bootstrap` in their `config.toml` or to
+`ALTERNET_BOOTSTRAP`. To check from another computer that the port is open:
+`nc -vz <public address> 4001`. Once somebody has connected, the log contains
+`reachable at`.
 
----
+## Backup
 
-## What a Seed Node Does
+Only one file cannot be recreated: `identity.key` in the data directory. It
+determines the id of the node; whoever has it can pretend to be the node. Keep
+the copy secret.
 
-### DHT Routing (Kademlia)
+```bash
+sudo install -m 0600 /var/lib/alternet/identity.key /root/alternet-identity.key
+```
 
-When a new peer starts it dials one or more known seed nodes and performs a Kademlia
-bootstrap walk. This populates its local routing table with dozens of peers close to its
-own peer ID. After that the new peer no longer needs to contact seed nodes directly —
-it finds peers through its routing table. Seed nodes therefore see the highest connection
-churn but carry low per-connection bandwidth once the newcomer is bootstrapped.
+With Docker:
 
-### Content Replication
+```bash
+docker compose cp alternet-node:/var/lib/alternet/identity.key .
+```
 
-AlterNet stores published content as content-addressed chunks distributed across the
-DHT. Seed nodes, because they are online continuously and cover a wide region of the
-Kademlia keyspace, store more chunks than typical peers. This improves availability:
-chunks remain reachable even when their original publisher goes offline. Replication is
-automatic; you do not configure it manually.
+To restore it, stop the node, put the file back (owner `alternet`, mode `0600`)
+and start the node.
 
-### What a Seed Node Does NOT Do
+## Updating
 
-- It does not decrypt or inspect user content (content is encrypted at rest in the DHT).
-- It carries no administrative authority — it cannot ban peers, modify content, or
-  override network rules.
-- It does not store private user data or metadata beyond what any ordinary DHT participant
-  stores.
+| Installation | Command |
+| --- | --- |
+| Release | `sudo bash install.sh` (or `--version v0.2.1`) |
+| Source | `git pull`, then `sudo bootstrap/install.sh --from-source` |
+| Docker, published image | `docker compose pull && docker compose up -d` |
+| Docker, own image | `git pull`, then `docker compose up -d --build` |
 
----
+The configuration and the data are kept. Changes are listed in
+[CHANGELOG.md](../CHANGELOG.md).
 
-## Security Considerations
+## Removing
 
-- Run as the unprivileged `alternet` user as shown in the systemd instructions above.
-- Restrict filesystem access: the process only needs `ALTERNET_DATA_DIR`.
-- Rate-limit inbound TCP connections at the firewall (`ufw limit 4001/tcp`) to mitigate
-  connection-flood attacks.
-- Keep the binary up to date and subscribe to security advisories for the repository.
-- Back up `$ALTERNET_DATA_DIR/identity` — losing it means losing your stable peer ID
-  and your position in the DHT keyspace (community list entry would need to be updated).
-  Set permissions to `600` owned by the `alternet` user.
+```bash
+sudo systemctl disable --now alternet-node
+sudo rm /etc/systemd/system/alternet-node.service /usr/local/bin/alternet-node
+sudo rm -r /etc/alternet /var/lib/alternet   # deletes the identity as well
+sudo userdel alternet
+```

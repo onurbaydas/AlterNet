@@ -1,2 +1,25 @@
 /target/
 **/*.rs.bk
+
+# Frontend
+/alternet-browser/node_modules/
+/alternet-browser/dist/
+/alternet-browser/dist-demo/
+/alternet-browser/src-tauri/gen/
+
+# Fuzzing
+/fuzz/target/
+/fuzz/Cargo.lock
+/fuzz/corpus/
+/fuzz/artifacts/
+
+# Local state and secrets
+*.key
+*.log
+.env
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

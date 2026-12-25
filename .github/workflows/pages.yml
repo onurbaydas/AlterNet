@@ -1,0 +1,59 @@
+name: Demo (GitHub Pages)
+
+# Builds the browser interface against a simulated backend and publishes it to
+# https://onurbaydas.github.io/AlterNet/. The demo has no network traffic.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "alternet-browser/**"
+      - "!alternet-browser/src-tauri/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: alternet-browser/package-lock.json
+      - run: npm ci
+        working-directory: alternet-browser
+      - run: npm run build:demo
+        working-directory: alternet-browser
+      - name: Serve the application for unknown paths
+        run: cp alternet-browser/dist-demo/index.html alternet-browser/dist-demo/404.html
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: alternet-browser/dist-demo
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

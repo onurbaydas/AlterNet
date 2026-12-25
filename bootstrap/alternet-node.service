@@ -1,0 +1,52 @@
+[Unit]
+Description=AlterNet node
+Documentation=https://github.com/onurbaydas/AlterNet/blob/main/bootstrap/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=alternet
+Group=alternet
+StateDirectory=alternet
+StateDirectoryMode=0700
+UMask=0077
+Environment=ALTERNET_DATA_DIR=/var/lib/alternet
+Environment=RUST_LOG=info NO_COLOR=1
+ExecStart=/usr/local/bin/alternet-node --config /etc/alternet/config.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+LimitNOFILE=65536
+MemoryMax=1G
+TasksMax=256
+
+# The node needs the network and its state directory, nothing else.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+PrivateDevices=true
+PrivateTmp=true
+PrivateUsers=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

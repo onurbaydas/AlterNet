@@ -1,0 +1,64 @@
+name: Hata bildirimi / Bug report
+description: Tekrarlanabilir bir sorun bildirin / Report a reproducible problem
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Güvenlik açıklarını burada bildirmeyin, [SECURITY.md](https://github.com/onurbaydas/AlterNet/blob/main/SECURITY.md) dosyasındaki yolu izleyin.
+        Do not report vulnerabilities here; follow [SECURITY.md](https://github.com/onurbaydas/AlterNet/blob/main/SECURITY.md).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Ne oldu? / What happened?
+      description: Beklenen ve gerçekleşen davranış / Expected and actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Tekrarlama adımları / Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Bileşen / Component
+      options:
+        - Masaüstü tarayıcı / Desktop browser
+        - Komut satırı / Command line (alternet)
+        - Sunucu düğümü / Server node (alternet-node)
+        - Çekirdek kütüphane / Core library
+        - Demo
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sürüm / Version
+      description: "`alternet --version`, `alternet-node --version` veya commit / or the commit"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: İşletim sistemi / Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Docker
+        - Diğer / Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Günlük / Log
+      description: Parolaları, anahtarları ve paylaşmak istemediğiniz IP ve alter:// adreslerini silin. / Remove passwords, keys, and any IP and alter:// addresses you do not want to share.
+      render: text

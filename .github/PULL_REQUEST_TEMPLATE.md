@@ -1,61 +1,18 @@
-## Summary
+## What changes and why
 
-<!-- What changed? Keep it concrete. -->
+<!-- What was wrong or missing, and how does this fix it? Link the issue if there is one. -->
 
-## Motivation
+## Security and compatibility
 
-<!-- Why is this needed? What problem does it solve? -->
+<!-- Effects on data from other nodes, keys, privacy, stored files or the network protocol. Write "none" if you checked. -->
 
-## Type of Change
-
-- [ ] Documentation only
-- [ ] Bug fix
-- [ ] Feature
-- [ ] Refactor
-- [ ] Security hardening
-- [ ] Build, CI, or release
-
-## Affected Area
-
-- [ ] AlterFS / content store
-- [ ] Manifest publishing
-- [ ] libp2p network / DHT
-- [ ] Naming / Web of Trust
-- [ ] Replication / pinning / GC
-- [ ] Privacy routing / Tor / onion
-- [ ] WASM apps
-- [ ] CLI
-- [ ] Tauri browser
-- [ ] Docker or service files
-
-## Security Impact
-
-<!-- Mention integrity, signatures, DHT records, browser handling, WASM capabilities, privacy, or "None". -->
-
-## Testing
+## Checks
 
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
-- [ ] `npm run build` from `alternet-browser`
-- [ ] Manual CLI test
-- [ ] Manual browser test
+- [ ] `npm run build` in `alternet-browser` (interface changes)
+- [ ] Documentation and `CHANGELOG.md` updated, if users notice the change
+- [ ] No keys, passwords or personal data in the change
 
-Notes:
-
-<!-- Include commands, OS, logs, screenshots, or why a check was not run. -->
-
-## Documentation
-
-- [ ] README or architecture docs updated
-- [ ] Threat model updated
-- [ ] Security notes updated
-- [ ] Not needed
-
-## Checklist
-
-- [ ] Content integrity is preserved with CID verification.
-- [ ] Mutable records are signed or safely scoped.
-- [ ] Browser and WASM input is treated as untrusted.
-- [ ] No required central authority was introduced.
-- [ ] No secrets, identity files, or private data are included.
+<!-- If you could not run a check, say which and why. -->

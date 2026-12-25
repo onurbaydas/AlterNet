@@ -1,0 +1,253 @@
+name: Build packages
+
+# Called by release.yml and nightly.yml: builds the desktop application and the
+# server archives and uploads them to an existing GitHub release.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag of the release"
+        required: true
+        type: string
+      release-id:
+        description: "Numeric id of the release"
+        required: true
+        type: string
+      updater:
+        description: "Create signed update packages if the signing key is configured"
+        required: true
+        type: boolean
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      WINDOWS_CERTIFICATE:
+        required: false
+      WINDOWS_CERTIFICATE_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Link liblzma statically instead of relying on the version of the system.
+  LZMA_API_STATIC: "1"
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One universal macOS build runs on both Apple Silicon and Intel.
+          - os: macos-latest
+            args: "--target universal-apple-darwin"
+            targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - os: ubuntu-22.04
+            args: ""
+            targets: ""
+          - os: windows-latest
+            args: ""
+            targets: ""
+    env:
+      # Optional code-signing secrets. Without them the packages are built
+      # unsigned. The Apple values are not set under their APPLE_* names here:
+      # Tauri starts signing as soon as APPLE_CERTIFICATE exists, even when it
+      # is empty.
+      MAC_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      # Same version as rust-toolchain.toml, so the extra targets are added to
+      # the toolchain that actually builds.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-14
+        with:
+          toolchain: 1.96.0
+          targets: ${{ matrix.targets }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev patchelf
+
+      - name: Enable Apple code signing
+        if: runner.os == 'macOS' && env.MAC_CERTIFICATE != ''
+        env:
+          C_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          C_IDENT: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          C_ID: ${{ secrets.APPLE_ID }}
+          C_PW: ${{ secrets.APPLE_PASSWORD }}
+          C_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          {
+            echo "APPLE_CERTIFICATE<<EOF_CERT"; echo "$MAC_CERTIFICATE"; echo "EOF_CERT"
+            echo "APPLE_CERTIFICATE_PASSWORD=$C_PASS"
+            echo "APPLE_SIGNING_IDENTITY=$C_IDENT"
+            echo "APPLE_ID=$C_ID"
+            echo "APPLE_PASSWORD=$C_PW"
+            echo "APPLE_TEAM_ID=$C_TEAM"
+          } >> "$GITHUB_ENV"
+
+      # Tauri signs with the certificate whose thumbprint it is given.
+      - name: Enable Windows code signing
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "certificate.pfx"
+          [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $certificate = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $file
+          $windows = @{ certificateThumbprint = $certificate.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = "http://timestamp.digicert.com" }
+          @{ bundle = @{ windows = $windows } } | ConvertTo-Json -Depth 4 | Set-Content alternet-browser/src-tauri/tauri.signing.json
+          "SIGNING_ARGS=--config src-tauri/tauri.signing.json" >> $env:GITHUB_ENV
+
+      # Update packages need the signing key and its public half in
+      # tauri.conf.json. Without them the application is built without update
+      # packages; Tauri would otherwise stop with an error. Line breaks at the
+      # end of a pasted key would make it undecodable.
+      - name: Configure the updater
+        shell: bash
+        env:
+          UPDATER: ${{ inputs.updater }}
+          RAW_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          RAW_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          create=false
+          public_key=$(jq -r '.plugins.updater.pubkey // ""' alternet-browser/src-tauri/tauri.conf.json)
+          if [ "$UPDATER" = true ] && [ -n "$RAW_KEY" ] && [ -z "$public_key" ]; then
+            echo "::warning::A signing key is configured, but plugins.updater.pubkey is empty; no update packages are created."
+          elif [ "$UPDATER" = true ] && [ -n "$RAW_KEY" ]; then
+            create=true
+            key=$(printf '%s' "$RAW_KEY" | tr -d '\r\n')
+            password=$(printf '%s' "$RAW_PASSWORD" | tr -d '\r\n')
+            echo "::add-mask::$key"
+            if [ -n "$password" ]; then echo "::add-mask::$password"; fi
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY=$key"
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$password"
+            } >> "$GITHUB_ENV"
+          fi
+          echo "UPLOAD_UPDATER=$create" >> "$GITHUB_ENV"
+          printf '{"bundle":{"createUpdaterArtifacts":%s}}\n' "$create" > alternet-browser/src-tauri/tauri.updater.json
+
+      - name: Install frontend dependencies
+        working-directory: alternet-browser
+        run: npm ci
+
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: alternet-browser
+          args: ${{ matrix.args }} --config src-tauri/tauri.updater.json ${{ env.SIGNING_ARGS }}
+          releaseId: ${{ inputs.release-id }}
+          # Only shown by the updater; the release notes are written elsewhere.
+          releaseBody: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.tag }}
+          uploadUpdaterJson: ${{ env.UPLOAD_UPDATER }}
+
+  server:
+    name: Command line and node (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-14
+        with:
+          toolchain: 1.96.0
+          targets: ${{ matrix.targets }}
+
+      - name: Build
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          IFS=, read -ra targets <<< "$TARGETS"
+          for target in "${targets[@]}"; do
+            cargo build --release --locked --target "$target" -p alternet-cli -p alternet-node
+          done
+
+      - name: Package
+        shell: bash
+        env:
+          NAME: alternet-${{ matrix.name }}
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          mkdir -p "dist/$NAME"
+          for program in alternet alternet-node; do
+            case "$RUNNER_OS" in
+              macOS) lipo -create -output "dist/$NAME/$program" target/*-apple-darwin/release/"$program" ;;
+              Windows) cp "target/$TARGETS/release/$program.exe" "dist/$NAME/" ;;
+              *) cp "target/$TARGETS/release/$program" "dist/$NAME/" ;;
+            esac
+          done
+          cp LICENSE README.md "dist/$NAME/"
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp bootstrap/alternet-node.service bootstrap/config.example.toml "dist/$NAME/"
+          fi
+          "dist/$NAME/alternet" --version
+          "dist/$NAME/alternet-node" --version
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$NAME.zip" "$NAME"
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+          rm -r "$NAME"
+
+      - name: Upload to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber

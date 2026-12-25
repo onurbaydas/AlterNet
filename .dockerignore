@@ -1,0 +1,10 @@
+# Only what the Dockerfile copies is sent to the builder.
+*
+!Cargo.toml
+!Cargo.lock
+!alternet-core/
+!alternet-cli/Cargo.toml
+!alternet-node/
+!alternet-browser/src-tauri/Cargo.toml
+!libp2p-community-tor/
+**/target/
