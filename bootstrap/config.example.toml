@@ -1,0 +1,37 @@
+# Configuration of alternet-node, read from /etc/alternet/config.toml.
+# Commented lines are examples. Unknown names are reported as errors.
+# Environment variables (ALTERNET_PORT, ALTERNET_QUOTA, ...) override this file.
+
+# TCP and UDP (QUIC) port. Open both in the firewall.
+port = 4001
+
+# Public addresses of this server. Needed when it cannot see them itself, as on
+# cloud servers whose public address is translated (1:1 NAT).
+# external_addresses = ["/ip4/203.0.113.5/tcp/4001", "/ip4/203.0.113.5/udp/4001/quic-v1"]
+
+# Storage limit. Default: 5 % of the free space, between 1 and 50 GiB.
+# quota = "20GB"
+
+# Nodes contacted first, for example another server of yours.
+# bootstrap = ["/ip4/198.51.100.7/tcp/4001/p2p/<node id>"]
+
+# Relay connections and onion packets for others.
+relay = true
+
+# Answer lookups of other nodes.
+dht_server = true
+
+# Finding nodes on the local network and asking a router to forward the port are
+# meant for computers at home.
+mdns = false
+upnp = false
+
+# clear, padded, onion or tor. Default: padded.
+# privacy = "padded"
+
+# Relays per onion route, 2 to 4; used with privacy = "onion".
+# onion_hops = 2
+
+# SOCKS5 address of a running Tor daemon; used with privacy = "tor". Without it
+# the built-in Tor client is used.
+# tor_proxy = "127.0.0.1:9050"

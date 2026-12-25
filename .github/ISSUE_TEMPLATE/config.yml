@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Güvenlik açığı bildir / Report a vulnerability
+    url: https://github.com/onurbaydas/AlterNet/security/policy
+    about: Güvenlik sorunlarını herkese açık yazmayın / Do not report security problems publicly

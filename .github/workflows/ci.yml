@@ -1,63 +1,148 @@
 name: CI
-# To run fuzz tests: cargo +nightly fuzz run fuzz_manifest_deserialize -- -max_total_time=60
-# To run fuzz tests: cargo +nightly fuzz run fuzz_alter_uri -- -max_total_time=60
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: ["main"]
 
 env:
   CARGO_TERM_COLOR: always
 
-jobs:
-  build:
-    name: Rust Build and Test on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+permissions:
+  contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: alternet-browser/package-lock.json
+      - run: npm ci
+        working-directory: alternet-browser
+      - name: Type check and build
+        run: npm run build
+        working-directory: alternet-browser
+      - name: Build the demo
+        run: npm run build:demo
+        working-directory: alternet-browser
+      - name: Check that invoke() arguments match the Tauri commands
+        run: python3 scripts/check_invokes.py .
+      - name: Check that Tauri npm packages match the Rust crates
+        run: python3 scripts/check_tauri_versions.py .
+      - name: npm audit
+        run: npm audit --audit-level=high
+        working-directory: alternet-browser
+
+  scripts:
+    name: Server files
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck bootstrap/install.sh
+      - run: docker compose config --quiet
+      - run: docker build --check .
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: rustfmt, clippy
+      # Same version as rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-14
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
 
-    - name: Install System Dependencies
-      if: runner.os == 'Linux'
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: alternet-browser/package-lock.json
 
-    - name: Install macOS Dependencies
-      if: runner.os == 'macOS'
-      run: brew install openssl pkg-config
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 
-    - name: Cargo Cache
-      uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-    - name: Check Formatting
-      run: cargo fmt --all -- --check
+      # tauri::generate_context!() requires the frontend bundle to exist.
+      - name: Build the frontend
+        working-directory: alternet-browser
+        run: |
+          npm ci
+          npm run build
 
-    - name: Clippy Lints
-      run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
 
-    - name: Run Tests
-      run: cargo test --all-targets --all-features
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-    - name: Security audit
-      continue-on-error: true
-      run: |
-        cargo install cargo-audit --locked
-        cargo audit
+      - name: Tests
+        run: cargo test --workspace --locked
 
-    - name: NPM security audit
-      run: npm audit --audit-level=high
-      working-directory: alternet-browser
-      continue-on-error: true
+      # The fuzz crate is not part of the workspace, so nothing else notices
+      # when a change to the core library breaks it.
+      - name: Check the fuzz targets
+        if: runner.os == 'Linux'
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo check --manifest-path fuzz/Cargo.toml --target-dir target/fuzz
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit
+      # Ignored advisories and their justification are in .cargo/audit.toml.
+      # Vulnerabilities not listed there fail the job; notices about
+      # unmaintained crates are only reported.
+      - run: cargo audit
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Blocks pull requests that add dependencies with known high-severity
+      # vulnerabilities.
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
