@@ -40,6 +40,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 const KAD_PROTOCOL: &str = "/alternet/kad/2.0.0";
 const IDENTIFY_PROTOCOL: &str = "/alternet/2.0.0";
+/// Every version of this program introduces itself with this prefix.
+const IDENTIFY_PREFIX: &str = "/alternet/";
+/// Upper bound for the list of peers known to run another program.
+const MAX_FOREIGN: usize = 1024;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Slower networks need more patience.
@@ -634,6 +638,7 @@ pub async fn spawn(
         listens: HashMap::new(),
         dials: HashMap::new(),
         peers: HashMap::new(),
+        foreign: HashSet::new(),
         listen_addrs: HashMap::new(),
         relays: HashMap::new(),
         circuits: HashMap::new(),
@@ -765,6 +770,8 @@ struct EventLoop {
     listens: HashMap<ListenerId, Reply<Multiaddr>>,
     dials: HashMap<libp2p::swarm::ConnectionId, Reply<PeerId>>,
     peers: HashMap<PeerId, PeerState>,
+    /// Peers that turned out to run another libp2p program, such as AlterChat.
+    foreign: HashSet<PeerId>,
     listen_addrs: HashMap<ListenerId, Vec<Multiaddr>>,
     /// Peers offering circuit relaying, with an address to reach them.
     relays: HashMap<PeerId, Multiaddr>,
@@ -906,6 +913,9 @@ impl EventLoop {
             })) => self.on_identified(peer_id, info),
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(found))) => {
                 for (peer, addr) in found {
+                    if self.foreign.contains(&peer) {
+                        continue;
+                    }
                     let opts = DialOpts::peer_id(peer)
                         .condition(PeerCondition::DisconnectedAndNotDialing)
                         .addresses(vec![addr])
@@ -962,6 +972,10 @@ impl EventLoop {
             } => {
                 if let Some(reply) = self.dials.remove(&connection_id) {
                     let _ = reply.send(Ok(peer_id));
+                }
+                if self.foreign.contains(&peer_id) {
+                    let _ = self.swarm.disconnect_peer_id(peer_id);
+                    return;
                 }
                 if let ConnectedPoint::Listener { send_back_addr, .. } = &endpoint
                     && !endpoint.is_relayed()
@@ -1045,6 +1059,17 @@ impl EventLoop {
     }
 
     fn on_identified(&mut self, peer: PeerId, info: identify::Info) {
+        // Discovery in the local network finds every libp2p program.
+        if !info.protocol_version.starts_with(IDENTIFY_PREFIX) {
+            tracing::debug!("{peer} is not an AlterNet node");
+            if self.foreign.len() >= MAX_FOREIGN {
+                self.foreign.clear();
+            }
+            self.foreign.insert(peer);
+            self.peers.remove(&peer);
+            let _ = self.swarm.disconnect_peer_id(peer);
+            return;
+        }
         // On the open internet only public addresses are useful, but a peer in
         // the same network is reached under its private one.
         let connected_locally = self
