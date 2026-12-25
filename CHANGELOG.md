@@ -20,6 +20,7 @@ The first state of the project that builds and works; it will be released as 0.2
 
 - Addresses are 56 characters with a version and a checksum
 - Only kept sites are served to others; visited ones are not
+- Other libp2p programs in the local network, such as AlterChat, are disconnected and no longer counted as peers
 - All documentation has been rewritten
 
 ### Removed
