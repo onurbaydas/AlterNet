@@ -136,7 +136,7 @@ More in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Install
 
-Ready-made packages appear on the [releases page](https://github.com/onurbaydas/AlterNet/releases) once the first version is published. Until then, build from source.
+Ready-made packages are on the [releases page](https://github.com/onurbaydas/AlterNet/releases/latest). You can also build from source.
 
 <details open>
 <summary><b>Command line tool and node</b></summary>

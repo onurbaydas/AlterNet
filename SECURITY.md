@@ -24,8 +24,6 @@ a volunteer project: there is no guaranteed response time and no reward.
 | `main` | yes |
 | Older releases, `nightly` builds | no |
 
-As long as there is no release, only `main` is supported.
-
 AlterNet has not been reviewed by an independent party. Do not rely on it where a
 failure would put somebody in danger.
 
