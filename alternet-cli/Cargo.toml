@@ -16,7 +16,7 @@ path = "src/main.rs"
 alternet-core = { path = "../alternet-core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-rpassword = "7"
+rpassword = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.52.3", features = ["full"] }
